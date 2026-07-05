@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Fikey demo</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        max-width: 640px;
+        margin: 2rem auto;
+        padding: 0 1rem;
+      }
+      button {
+        margin: 0.25rem 0.5rem 0.25rem 0;
+        padding: 0.5rem 1rem;
+      }
+      #status {
+        margin-top: 1.5rem;
+        padding: 1rem;
+        border: 1px solid #ccc;
+        border-radius: 6px;
+        white-space: pre-wrap;
+        font-family: ui-monospace, monospace;
+      }
+      #log {
+        margin-top: 1rem;
+        font-family: ui-monospace, monospace;
+        font-size: 0.85rem;
+        color: #555;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Fikey demo</h1>
+    <p>Non-custodial session wallet for Fiber Network — demo flow.</p>
+
+    <div>
+      <button id="create-wallet">Create Wallet</button>
+      <button id="approve-session" disabled>Approve Session</button>
+      <button id="play" disabled>Play (fire payments)</button>
+      <button id="cash-out" disabled>Cash Out</button>
+    </div>
+
+    <div id="status">No wallet yet.</div>
+    <div id="log"></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

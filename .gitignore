@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+
+# Rust
+/packages/vault-script/target/
+
+# Vite
+apps/demo/.vite/
+.claude
+CLAUDE.md

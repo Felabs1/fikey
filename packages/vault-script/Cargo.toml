@@ -1,0 +1,44 @@
+[package]
+name = "vault-script"
+version = "0.1.0"
+edition = "2021"
+
+# TODO(research): pin ckb-std to a version confirmed compatible with the
+# ckb-auth version/API chosen once verify_auth is implemented for real.
+# See docs/RESEARCH.md.
+[dependencies]
+ckb-std = "0.16"
+
+# TODO(research): confirm ckb-testtool version compatible with the above.
+[dev-dependencies]
+ckb-testtool = "0.11"
+
+[features]
+default = ["contract"]
+# The real deployable CKB-VM binary. On by default so a plain `cargo build
+# --release` produces the no_std/no_main contract executable.
+contract = []
+# Enables building this crate in ordinary std mode (instead of no_std/no_main)
+# so `cargo check`/IDE tooling can compile it without the CKB-VM entry point.
+library = []
+
+# Only build the bin target when the "contract" feature is active. Combined
+# with `default = ["contract"]`, running tests as
+# `cargo test --no-default-features --features library --test vault_tests`
+# skips building this bin entirely - which matters because in library mode
+# `#![no_main]` is still applied outside `cfg(test)` (see src/main.rs) while
+# `entry!`/`default_alloc!` are skipped, so a plain (non-test) library-mode
+# build of the bin has no entry point and fails to link. The integration
+# tests don't depend on this bin as a Rust dependency anyway (no [lib]
+# target) - they only need ckb-testtool.
+[[bin]]
+name = "vault-script"
+path = "src/main.rs"
+required-features = ["contract"]
+
+[profile.release]
+overflow-checks = true
+codegen-units = 1
+lto = true
+opt-level = "z"
+panic = "abort"

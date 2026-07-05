@@ -1,0 +1,7 @@
+# packages/vault-script is a standalone Cargo crate and is intentionally
+# NOT listed here - it has its own toolchain (see packages/vault-script/Cargo.toml).
+packages:
+  - "packages/queue"
+  - "packages/session"
+  - "packages/sdk"
+  - "apps/*"
