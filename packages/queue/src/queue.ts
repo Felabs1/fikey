@@ -51,7 +51,7 @@ export class PaymentQueue {
           invoice,
           status: "Failed",
           paymentHash: sent.payment_hash,
-          error: payment.failed_error,
+          error: payment.failed_error ?? undefined,
         };
       }
       await sleep(pollIntervalMs);

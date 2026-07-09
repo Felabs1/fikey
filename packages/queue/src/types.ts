@@ -1,5 +1,9 @@
-/** Terminal or in-flight status of a single Fiber payment, as reported by `get_payment`. */
-export type PaymentStatus = "Inflight" | "Success" | "Failed";
+/**
+ * Status of a single Fiber payment, as reported by `get_payment` / `send_payment`.
+ * Transitions `Created -> Inflight -> Success | Failed` (confirmed against
+ * `fiber-json-types::payment::PaymentStatus` in the fnn source, 2026-07-08).
+ */
+export type PaymentStatus = "Created" | "Inflight" | "Success" | "Failed";
 
 export interface PaymentResult {
   invoice: string;

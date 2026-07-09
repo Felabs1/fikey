@@ -1,4 +1,4 @@
-import { PaymentQueue } from "@fikey/queue";
+import { parseInvoice, PaymentQueue } from "@fikey/queue";
 import type { PaymentResult, QueueConfig } from "@fikey/queue";
 import type { Session, SessionConfig, SessionStatus } from "./types.js";
 
@@ -51,11 +51,17 @@ function getSessionOrThrow(sessionId: string): Session {
   return session;
 }
 
-// TODO(research): decoding a Fiber/CKB invoice string to get its amount is
-// unconfirmed (see docs/RESEARCH.md). Stubbed as a fixed placeholder cost
-// until invoice parsing is wired in.
-function invoiceCostPlaceholder(_invoice: string): bigint {
-  return 0n;
+/**
+ * Decodes the invoice via the node's `parse_invoice` RPC to get its amount
+ * for cap-checking. Fails closed (throws) on an invoice with no fixed
+ * amount - Fikey's cap guarantee can't be enforced against an unpriced spend.
+ */
+async function invoiceCost(nodeUrl: string, invoice: string): Promise<bigint> {
+  const parsed = await parseInvoice(nodeUrl, invoice);
+  if (parsed.amount === null) {
+    throw new Error("Invoice has no fixed amount - cannot enforce session cap against it");
+  }
+  return BigInt(parsed.amount);
 }
 
 export async function pay(sessionId: string, invoice: string): Promise<PaymentResult> {
@@ -69,7 +75,7 @@ export async function pay(sessionId: string, invoice: string): Promise<PaymentRe
     throw new Error(`Session ${sessionId} has expired`);
   }
 
-  const cost = invoiceCostPlaceholder(invoice);
+  const cost = await invoiceCost(session.nodeUrl, invoice);
   if (session.spent + cost > session.cap) {
     throw new Error(`Session ${sessionId} budget exceeded: cap=${session.cap} spent=${session.spent} cost=${cost}`);
   }

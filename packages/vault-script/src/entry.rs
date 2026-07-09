@@ -2,7 +2,7 @@ use ckb_std::ckb_constants::Source;
 use ckb_std::ckb_types::prelude::Unpack;
 use ckb_std::high_level::{
     load_cell_capacity, load_cell_lock_hash, load_header, load_script, load_script_hash,
-    load_tx_hash, load_witness_args,
+    load_witness_args,
 };
 
 use crate::args::{self, VaultArgs};
@@ -25,16 +25,12 @@ pub fn run() -> Result<(), Error> {
         .raw_data();
     let spend_witness = witness::parse(&lock_bytes)?;
 
-    // TODO(research): the message hash domain for ckb-auth is unconfirmed
-    // (see docs/RESEARCH.md). Using the raw tx hash as a placeholder.
-    let message = load_tx_hash()?;
-
     match spend_witness.path {
-        PathFlag::Owner => verify_auth(&vault_args.owner_auth, &message, &spend_witness.signature),
+        PathFlag::Owner => verify_auth(&vault_args.owner_auth, &spend_witness.signature),
         PathFlag::Session => {
             check_not_expired(&vault_args)?;
             check_cap(&vault_args)?;
-            verify_auth(&vault_args.session_auth, &message, &spend_witness.signature)
+            verify_auth(&vault_args.session_auth, &spend_witness.signature)
         }
     }
 }

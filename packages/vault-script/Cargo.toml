@@ -3,15 +3,40 @@ name = "vault-script"
 version = "0.1.0"
 edition = "2021"
 
-# TODO(research): pin ckb-std to a version confirmed compatible with the
-# ckb-auth version/API chosen once verify_auth is implemented for real.
-# See docs/RESEARCH.md.
+# ckb-std bumped to 1.1 to match ckb-auth-rs's own requirement (see
+# ckb-auth-rs below) - it needs spawn_cell/exec_cell from ckb-std's
+# high_level module. ckb-auth-rs isn't published on crates.io; pinned to a
+# specific commit on the nervosnetwork/ckb-auth monorepo (no tagged
+# releases exist there as of 2026-07-09) rather than a floating branch.
+# See docs/RESEARCH.md "ckb-auth version pinning".
 [dependencies]
-ckb-std = "0.16"
+ckb-std = "1.1"
+ckb-auth-rs = { git = "https://github.com/nervosnetwork/ckb-auth", rev = "7c207fb68feeb299ad6eb441551a2ecfe020f180" }
 
-# TODO(research): confirm ckb-testtool version compatible with the above.
+# No ckb-testtool: it bundles ckb-script 0.11x/0.116.x, whose SPAWN ecall
+# constant is 2101 - stale vs. ckb-std 1.1's SYS_SPAWN=2601 (spawn's ecall
+# number was renumbered upstream between ckb-std v0.15 and v0.16; no
+# published ckb-testtool has caught up as of 2026-07-09). Testing against
+# the stale constant would mean testing a DIFFERENT ecall number than what
+# the real deployed contract (built against ckb-std 1.1) actually uses -
+# tests would pass while the real binary could fail on a live node. Instead,
+# ckb-script/ckb-types/ckb-chain-spec 1.1 are used directly to build a small
+# custom verifier harness (see tests/vault_tests.rs), matching ckb-std 1.1's
+# syscall numbering exactly. See docs/RESEARCH.md "vault-script build/
+# toolchain notes". secp256k1 (recovery feature) and blake2b-ref are for the
+# test harness's own host-side signing: it needs to replicate ckb-auth's
+# generate_sighash_all algorithm and produce real recoverable signatures,
+# since ckb_auth_rs's own functions are riscv64-gated and unusable from
+# host-side test code.
 [dev-dependencies]
-ckb-testtool = "0.11"
+ckb-script = "1.1"
+ckb-types = "1.1"
+ckb-chain-spec = "1.1"
+ckb-traits = "1.1"
+ckb-error = "1.1"
+secp256k1 = { version = "0.29", features = ["recovery"] }
+blake2b-ref = "0.3"
+rand = "0.8"
 
 [features]
 default = ["contract"]

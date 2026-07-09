@@ -2,26 +2,36 @@
  * Minimal JSON-RPC client for talking to a Fiber node (fnn) directly over
  * HTTP, as an alternative to shelling out to fnn-cli.
  *
- * TODO(research): the exact request/response shapes below for `send_payment`
- * and `get_payment` are NOT confirmed against a live node yet - see
- * docs/RESEARCH.md. Field names, nesting, and the terminal status enum
- * values are all placeholders until verified.
+ * Request/response shapes below are confirmed (2026-07-08) against the fnn
+ * source (`fiber-json-types::payment` / `fiber-lib::rpc::payment`), matching
+ * what `fnn-cli payment send_payment` / `get_payment` sends on the wire - see
+ * docs/RESEARCH.md.
  */
 
-export interface RpcRequest {
+import type { PaymentStatus } from "./types.js";
+
+/** Mirrors `SendPaymentCommandParams` - only the fields Fikey needs are sent. */
+export interface SendPaymentParams {
   invoice: string;
 }
 
-export interface SendPaymentResponse {
-  // TODO(research): confirm actual field name(s) - payment_hash? id?
+/** Mirrors `GetPaymentCommandParams`. */
+export interface GetPaymentParams {
   payment_hash: string;
 }
 
-export interface GetPaymentResponse {
+/**
+ * Mirrors `GetPaymentCommandResult`, which both `send_payment` and
+ * `get_payment` return (send_payment returns the freshly-created payment's
+ * initial status, not just a bare hash).
+ */
+export interface PaymentCommandResult {
   payment_hash: string;
-  // TODO(research): confirm actual status enum values reported by the node.
-  status: "Inflight" | "Success" | "Failed";
-  failed_error?: string;
+  status: PaymentStatus;
+  created_at: string;
+  last_updated_at: string;
+  failed_error: string | null;
+  fee: string;
 }
 
 let nextId = 1;
@@ -49,14 +59,37 @@ async function callRpc<T>(nodeUrl: string, method: string, params: unknown[]): P
   return body.result as T;
 }
 
-// TODO(research): confirm the `send_payment` method name and param shape
-// against a running fnn node (this is a guess based on the general Fiber
-// RPC naming convention).
-export async function sendPayment(nodeUrl: string, invoice: string): Promise<SendPaymentResponse> {
-  return callRpc<SendPaymentResponse>(nodeUrl, "send_payment", [{ invoice } satisfies RpcRequest]);
+export async function sendPayment(nodeUrl: string, invoice: string): Promise<PaymentCommandResult> {
+  return callRpc<PaymentCommandResult>(nodeUrl, "send_payment", [{ invoice } satisfies SendPaymentParams]);
 }
 
-// TODO(research): confirm the `get_payment` method name and param shape.
-export async function getPayment(nodeUrl: string, paymentHash: string): Promise<GetPaymentResponse> {
-  return callRpc<GetPaymentResponse>(nodeUrl, "get_payment", [{ payment_hash: paymentHash }]);
+export async function getPayment(nodeUrl: string, paymentHash: string): Promise<PaymentCommandResult> {
+  return callRpc<PaymentCommandResult>(nodeUrl, "get_payment", [
+    { payment_hash: paymentHash } satisfies GetPaymentParams,
+  ]);
+}
+
+/** Mirrors `ParseInvoiceParams`. */
+export interface ParseInvoiceParams {
+  invoice: string;
+}
+
+/**
+ * Mirrors the parts of `CkbInvoice` Fikey needs. `amount` is `null` for an
+ * invoice with no fixed amount (hex-encoded u128 shannons otherwise).
+ */
+export interface ParsedInvoice {
+  amount: string | null;
+}
+
+export interface ParseInvoiceResult {
+  invoice: ParsedInvoice;
+}
+
+/** Decodes an invoice address via the node's own `parse_invoice` RPC - no need to reimplement the encoding client-side. */
+export async function parseInvoice(nodeUrl: string, invoice: string): Promise<ParsedInvoice> {
+  const result = await callRpc<ParseInvoiceResult>(nodeUrl, "parse_invoice", [
+    { invoice } satisfies ParseInvoiceParams,
+  ]);
+  return result.invoice;
 }
