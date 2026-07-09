@@ -5,9 +5,36 @@ import { createInvoice } from "./invoice.js";
 // Routed through the Vite dev proxy (see vite.config.ts) to avoid CORS
 // when calling the Fiber node's RPC directly from the browser. Only works
 // under `pnpm --filter demo dev` - not a production URL.
-const NODE_URL = "/rpc"; // TODO: confirm default fnn RPC port/URL, and a real (non-dev-proxy) transport for production
-const SESSION_CAP = 100_000_000_000n; // 1,000 CKB in shannons, placeholder
-const SESSION_DURATION_MS = 10 * 60 * 1000; // 10 minutes, placeholder
+const NODE_URL = "/rpc"; // node1 (payer) via the Vite dev proxy
+
+// Real, live demo config (Phase 4 item 3): points at the deployed vault
+// script and the funded test vault cell used throughout Phase 4
+// verification (see docs/EXECUTION_PLAN.md Phase 4). The keys below are
+// throwaway TEST keys (0x11... owner / 0x22... session), also used by the
+// vault-script Rust tests - fine to commit for a hackathon demo, never do
+// this with real key material.
+const CKB_RPC_URL = "/ckb-rpc"; // CKB testnet gateway via the Vite dev proxy
+const PEER_PUBKEY = "021ebbaf3ebe084ebfb0e8d4e2d2c578cb06ff68f86d4d2d4a2bbcf4d043a51b84"; // node2 (receiver)
+const SESSION_PRIVATE_KEY = "0x2222222222222222222222222222222222222222222222222222222222222222";
+const VAULT = {
+  // Current deployed vault-script (docs/EXECUTION_PLAN.md Phase 3 item 2,
+  // "CURRENT deployment")
+  codeHash: "0x55b94fe60af6576e0ccf168dfe3721436eb384aefe18a9c23708f00d8148c32c",
+  hashType: "data2" as const,
+  // 78-byte VaultArgs: version 0, owner/session auth (blake160 of the test
+  // keys above), cap = 300 CKB, expiry far-future. Matches the live funded
+  // vault cell on testnet.
+  args: "0x0000f949a9cc83edefcd580eb3f0f3bae187c4d008db00a1d89d8870b116ec25fb33a8c1f762ae6dcc523800ac23fc060000000000000000000000ff9f724e180900000000000000000000000000",
+  cellDeps: [
+    // vault-script's own deployed cell
+    { txHash: "0x3ada53ced9686aa4a297dc55b1750b685d312c5c6de455e1ecd6bfa002b57b27", index: 0, depType: "code" as const },
+    // ckb-auth (the vault spawns into it - see docs/RESEARCH.md)
+    { txHash: "0x12c569a258dd9c5bd99f632bb8314b1263b90921ba31496467580d6b79dd14a7", index: 0, depType: "code" as const },
+  ],
+};
+// 100 CKB - leaves valid change back to the vault's ~300 CKB live cell and
+// stays under the vault's 300 CKB session cap.
+const FUNDING_AMOUNT = 10_000_000_000n;
 
 const createWalletBtn = document.getElementById(
   "create-wallet",
@@ -52,15 +79,17 @@ createWalletBtn.addEventListener("click", () => {
 });
 
 approveSessionBtn.addEventListener("click", async () => {
+  log("Opening vault-funded channel (takes ~1-2 min on testnet)...");
   const session = await createSession({
-    cap: SESSION_CAP,
-    expiresAt: Date.now() + SESSION_DURATION_MS,
     nodeUrl: NODE_URL,
+    ckbRpcUrl: CKB_RPC_URL,
+    peerPubkey: PEER_PUBKEY,
+    sessionPrivateKey: SESSION_PRIVATE_KEY,
+    vault: VAULT,
+    fundingAmount: FUNDING_AMOUNT,
   });
   sessionId = session.id;
-  log(
-    `Approved session ${session.id} (cap=${SESSION_CAP}, stub channel open).`,
-  );
+  log(`Approved session ${session.id} (cap=${session.cap}, channel status: ${session.status}).`);
   playBtn.disabled = false;
   cashOutBtn.disabled = false;
   renderStatus();
@@ -91,9 +120,10 @@ playBtn.addEventListener("click", async () => {
 
 cashOutBtn.addEventListener("click", async () => {
   if (!sessionId) return;
+  log("Cashing out (cooperative close, takes ~1-3 min)...");
   await closeSession(sessionId);
   log(
-    `Closed session ${sessionId}. Funds return to the owner key via the vault script.`,
+    `Closed session ${sessionId}. Channel balance settled on-chain to the owner's address.`,
   );
   playBtn.disabled = true;
   cashOutBtn.disabled = true;

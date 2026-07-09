@@ -81,20 +81,30 @@ remains open but non-blocking (see note above).
       to satisfy `ckb-std 1.1`'s C shim build script - a new requirement vs.
       the old `ckb-std 0.16`).
 
-      **TRUE FINAL deployment (2026-07-09, atomic-free build - see item 3):**
-      built with the corrected `RUSTFLAGS="-C target-feature=+zba,+zbb,+zbc,+zbs
-      -C passes=lower-atomic"` (see `packages/vault-script/README.md`),
-      confirmed via `objdump -d` to contain 0 atomic instructions. Stripped
-      (53360 → 26840 bytes) and deployed to CKB testnet: `code_hash
-      0x3feb05c276ddbeac696fa222b61b643386be73bfe4b23e5f8b8e3f3ff0a7fde2`,
+      **CURRENT deployment (2026-07-10, after two Phase 4 script fixes - see
+      Phase 4 item 1):** `code_hash
+      0x55b94fe60af6576e0ccf168dfe3721436eb384aefe18a9c23708f00d8148c32c`,
       `hash_type: data2`, deploy tx
-      `0x248c00cd0263f36c7660a592b10c4e246739f3bd66ae87c553622f169bf40626`
-      index 0. Verified live via `get_live_cell` (`status: "live"`). **This is
-      the code_hash to use for all future Phase 4 work** - the two earlier
-      deployments below are both stale/broken (contained un-runnable atomic
-      instructions) and should not be used.
+      `0x3ada53ced9686aa4a297dc55b1750b685d312c5c6de455e1ecd6bfa002b57b27`
+      index 0 (27056 bytes stripped). Same atomic-free build flags as before
+      (`RUSTFLAGS="-C target-feature=+zba,+zbb,+zbc,+zbs -C passes=lower-atomic"`,
+      see `packages/vault-script/README.md`), plus two behavioral fixes found
+      live during Phase 4 item 1: missing-header-dep = skip expiry check (not
+      hard-fail), and GroupInput-scoped cap accounting. **This is the
+      code_hash for all current/future work** - everything below is
+      stale/broken and should not be used.
       <details><summary>Superseded deployments (kept for history)</summary>
 
+      - `hash_type: data2`, code_hash `0x31c013deafae73fa10f9996f89f555b14f8fab908fd515ea9706f1d741bdaa69`,
+        deploy tx `0x2c3223f08c77c5dd56975749ca7f977833f9c24e182872970caccec4ad09648c` -
+        header-dep fix only; superseded when the live cap-check bug (counting
+        a co-signing peer's own change against the vault's cap) was found and
+        fixed (Phase 4 item 1).
+      - `hash_type: data2`, code_hash `0x3feb05c276ddbeac696fa222b61b643386be73bfe4b23e5f8b8e3f3ff0a7fde2`,
+        deploy tx `0x248c00cd0263f36c7660a592b10c4e246739f3bd66ae87c553622f169bf40626` -
+        the "atomic-free" Phase 3 deployment; superseded when Phase 4 item 1
+        found `check_not_expired` hard-fails without a header dep, which
+        Fiber's external-funding flow can never supply.
       - `hash_type: data1`, code_hash `0x451a692e874a9106be6b9d55e9c53ef4639d88db7bf4da3bb403290069030194`,
         deploy tx `0xfeb29dbfdeab3b85a59fe666d0ad7e336376a4e31b1d5a3cb73c6c50c390e0f8` -
         superseded once local testing revealed the vault script itself must
@@ -136,9 +146,31 @@ remains open but non-blocking (see note above).
           0x3feb05c276ddbeac696fa222b61b643386be73bfe4b23e5f8b8e3f3ff0a7fde2`
           (`hash_type: data2`) - see item 2 above for the full record and the
           two superseded prior deployments.
-- [ ] Revisit the header-dep-recency gap in the expiry check (already an open
+- [x] Revisit the header-dep-recency gap in the expiry check (already an open
       item in `docs/RESEARCH.md`) — decide whether to tighten it or document it
-      as a known limitation for the hackathon scope.
+      as a known limitation for the hackathon scope. **DECISION (2026-07-09):
+      document as a known limitation, not fixed.** Researched both
+      mitigations this item originally floated (bounding the header dep
+      against a `since` value; redesigning around an absolute-timestamp
+      `since` on the input) - neither actually closes the gap, since `since`
+      is only ever a consensus-enforced lower bound ("not before"), never
+      proof of real elapsed time; an attacker anchoring both a header dep
+      and a `since` value arbitrarily far in the past still passes either
+      check trivially. Cross-checked the standard CKB cheque lock's own
+      claim/refund deadline (`ckb-sdk-rust::tx_builder::cheque`) as the
+      closest real precedent - it sidesteps the identical problem (a new
+      right appears after a timeout) rather than solving it (an existing
+      right being revoked), confirming there's no clean native CKB primitive
+      for what session-key revocation needs. This is a structural limitation
+      of CKB's script model (no trusted current-time oracle inside a
+      deterministic VM), not an oversight fixable with a quick tightening
+      pass - a real fix needs an actual trusted timestamp source, out of
+      scope for the hackathon. **Accepted because it doesn't compromise the
+      vault's core guarantee:** `check_cap` is fully independent of
+      `check_not_expired` and stays sound regardless - even a session key
+      that bypasses expiry can never move more than `cap` out of the vault.
+      Documented in `packages/vault-script/src/entry.rs` (inline) and
+      `docs/RESEARCH.md` (full reasoning, for the Phase 5 honest writeup).
 
 **Risk / dependency:** Gated on Phase 2 (`only if Phase 2 passes`). No point
 hardening and deploying a vault that can't be used as a funding lock until we
@@ -146,10 +178,70 @@ know it can.
 
 ## Phase 4 — Connect the vault to the live flow
 
-- [ ] `createSession()` funds a real channel from the vault via external funding
-      (replaces the mocked pending session).
-- [ ] `closeSession()` calls `shutdown_channel` and confirms funds settle back
-      to the owner key (replaces the mark-as-closed stub).
+- [x] `createSession()` funds a real channel from the vault via external funding
+      (replaces the mocked pending session). **VERIFIED LIVE (2026-07-10):**
+      channel `0x754bfc4c87788fad3e6290ae645c82114e308077e3f82b0c829969847c15023c`
+      reached `ChannelReady` on both nodes, funded by the real vault cell via
+      the session key (path_flag 1) with zero owner interaction; the vault
+      cell was confirmed spent on-chain (`get_live_cell` → `unknown`, funding
+      outpoint `0x86bf41ed2aecc62ae8c0cbd36b2558943fc3e39b1b7df1f71ad2f2bab3068a45:0`).
+      Implementation: `packages/session/src/session.ts` (`createSession`),
+      `channel-rpc.ts` (confirmed RPC shapes), `vault.ts` (real client-side
+      signing, cap/expiry parsed from vault args). Getting here surfaced and
+      fixed **four real bugs**, each root-caused from live node logs (full
+      details in `docs/RESEARCH.md` "vault as external funding lock - live
+      integration findings"):
+        1. Vault script hard-failed without a header dep (`MissingHeaderDep`,
+           exit 9) - but Fiber's `submit_signed_funding_tx` rejects any raw-tx
+           change beyond witnesses ("only witnesses may change"), so a header
+           dep can never be supplied on this path. Fixed in `entry.rs`:
+           missing header dep = skip the expiry check (cap still binds);
+           redeployed.
+        2. `check_cap` counted a co-signing peer's own change as "leaving the
+           vault" (`CapExceeded`, exit 12) - Fiber's external-funding flow
+           always bundles the peer's own reserve input + change into the same
+           tx (~8000 CKB counted against a 300 CKB cap). Fixed in `entry.rs`:
+           leaving = vault's own GroupInput capacity - vault's own change;
+           redeployed (current code_hash `0x55b94fe6...`).
+        3. `vault.ts` sighash placeholder kept `path_flag` non-zero, but
+           ckb-auth's `generate_sighash_all` zeros the ENTIRE lock field
+           before hashing (`AuthFailed`, exit 10). Fixed: zero all 66 bytes.
+        4. noble-curves v2's `secp256k1.sign()` prehashes with sha256 by
+           default, so the signature was over `sha256(sighash)` instead of
+           the raw blake2b sighash (`AuthFailed`, exit 10, persisting after
+           fix 3). Fixed: `prehash: false`. Isolated via a host-side
+           recover-and-compare test before rerunning live.
+      Also learned operationally: incomplete open attempts leave the funding
+      cell reserved until `abandon_channel` is called on BOTH nodes, and
+      Fiber's default funding fee estimate under-budgets our 66-byte witness
+      by exactly 1 shannon (fixed via `funding_fee_rate: 2000`). Two new
+      Rust tests cover fixes 1-2 (6/6 pass against the deployed binary).
+- [x] `closeSession()` calls `shutdown_channel` and confirms funds settle back
+      to the owner key (replaces the mark-as-closed stub). **VERIFIED LIVE
+      (2026-07-10), full lifecycle in one process:** `createSession()` →
+      channel `0x95877949d5f46ad44c00185bb2c4b60b20d1359ebd14c0858a1cf2110c5f9346`
+      `ChannelReady` → `closeSession()` → `ShuttingDown` → `Closed` on both
+      nodes → settlement tx `0xc176d7eba12a054616f5e8a1a7e134e7134e405066f701e639d6fc1a511f12e3`
+      committed on-chain, spending the channel funding outpoint
+      (`0xa11da9e2...:0`) and paying 249.99999472 CKB to the owner's standard
+      secp256k1 address (args = the owner pubkey hash from the vault args -
+      fnn's `ShutdownChannelParams.close_script` only supports
+      secp256k1_blake160_sighash_all "for now", per its own field docs).
+      RPC shape: `shutdown_channel { channel_id, close_script, fee_rate,
+      force? }`, returns null; completion tracked by polling `list_channels`
+      with `include_closed: true` until `state_name == "Closed"`. Default
+      1000 shannons/KW close fee was sufficient (close tx witnesses are
+      standard-size - signed by the nodes' funding lock, not the vault).
+      **Fifth live bug found and fixed on the way (client-side only, no
+      redeploy):** a prior session's funding tx leaves a change cell under
+      the SAME vault lock, and Fiber's builder collects multiple vault cells
+      into one funding tx - two same-lock inputs form one script group, and
+      ckb-auth's sighash covers ALL group witnesses, but `vault.ts` only
+      hashed the first (funding tx rejected with `AuthFailed`, exit 10,
+      root-caused via `open_channel_with_external_funding` tx-dump showing 2
+      vault inputs). Fixed with a faithful multi-input
+      `generate_sighash_all` in `vault.ts`; the next run had two vault
+      inputs again and succeeded. See docs/RESEARCH.md finding 5.
 - [ ] Get the full demo path working end to end: create wallet → approve session
       → play (real payments, cap-enforced) → cash out (real settlement).
 

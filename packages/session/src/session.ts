@@ -1,36 +1,66 @@
 import { parseInvoice, PaymentQueue } from "@fikey/queue";
 import type { PaymentResult, QueueConfig } from "@fikey/queue";
+import {
+  openChannelWithExternalFunding,
+  listChannels,
+  shutdownChannel,
+  submitSignedFundingTx,
+} from "./channel-rpc.js";
+import { parseVaultArgs, signVaultFundingTx } from "./vault.js";
 import type { Session, SessionConfig, SessionStatus } from "./types.js";
 
 const DEFAULT_POLL_INTERVAL_MS = 500;
 const DEFAULT_MAX_WAIT_TIMEOUT_MS = 30_000;
+const CHANNEL_READY_POLL_INTERVAL_MS = 3_000;
+// A funding tx with a co-signing counterparty contribution (the channel
+// peer's own reserve, added automatically by Fiber - see docs/RESEARCH.md)
+// can take longer to reach ChannelReady than a single-party funding tx.
+const CHANNEL_READY_TIMEOUT_MS = 240_000;
+const CHANNEL_CLOSED_POLL_INTERVAL_MS = 3_000;
+const CHANNEL_CLOSED_TIMEOUT_MS = 240_000;
+
+// Standard secp256k1_blake160_sighash_all (same genesis type-script hash on
+// mainnet and testnet). closeSession settles the channel balance to this
+// lock with the OWNER's pubkey hash as args - fnn's ShutdownChannelParams
+// only supports this lock as a close_script "for now" (see channel-rpc.ts).
+const SECP256K1_BLAKE160_CODE_HASH = "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8";
 
 const sessions = new Map<string, Session>();
 const queues = new Map<string, PaymentQueue>();
+// closeSession needs the vault args (owner pubkey hash) and peer pubkey
+// from the original config; keyed the same way as `sessions`/`queues`.
+const configs = new Map<string, SessionConfig>();
 
 function randomSessionId(): string {
   return `sess_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
- * TODO(research): should call `open_channel_with_external_funding` against a
- * vault-script-locked output (see docs/RESEARCH.md - untested whether that
- * RPC accepts a custom lock script). For now this is a STUB: it creates a
- * local Session record with a mocked pending channel and does not touch the
- * network.
+ * Opens a real Fiber channel funded by an already-deployed, already-funded
+ * vault cell (config.vault), signed via the vault's session path (path_flag
+ * 1) - the delegated, capped/time-limited authority the vault grants,
+ * exercised here with no owner interaction. See docs/EXECUTION_PLAN.md
+ * Phase 4 item 1 for this task's scope (assumes the vault already exists
+ * and holds funds; does not create or fund a vault itself).
  */
 export async function createSession(config: SessionConfig): Promise<Session> {
+  const { cap, expiryMs } = parseVaultArgs(config.vault.args);
+
   const session: Session = {
     id: randomSessionId(),
-    cap: config.cap,
+    cap,
     spent: 0n,
-    expiresAt: config.expiresAt,
+    expiresAt: expiryMs,
     nodeUrl: config.nodeUrl,
-    channelId: undefined, // TODO: set once open_channel_with_external_funding returns a real channel id
+    channelId: undefined,
     status: "pending",
   };
-
   sessions.set(session.id, session);
+  configs.set(session.id, config);
   queues.set(
     session.id,
     new PaymentQueue({
@@ -40,6 +70,46 @@ export async function createSession(config: SessionConfig): Promise<Session> {
     } satisfies QueueConfig),
   );
 
+  const vaultLockScript = { code_hash: config.vault.codeHash, hash_type: config.vault.hashType, args: config.vault.args };
+  const { channel_id, unsigned_funding_tx } = await openChannelWithExternalFunding(config.nodeUrl, {
+    pubkey: config.peerPubkey,
+    funding_amount: `0x${config.fundingAmount.toString(16)}`,
+    public: true,
+    shutdown_script: vaultLockScript,
+    funding_lock_script: vaultLockScript,
+    funding_lock_script_cell_deps: config.vault.cellDeps.map((dep) => ({
+      out_point: { tx_hash: dep.txHash, index: `0x${dep.index.toString(16)}` },
+      dep_type: dep.depType,
+    })),
+    // Fiber's default fee estimate assumes a standard-size witness; the
+    // vault's is 1 byte larger, which live-tested as a mempool rejection
+    // short by exactly 1 shannon. 2000 shannons/KW (double CKB's network
+    // minimum of 1000) comfortably clears that margin. See channel-rpc.ts.
+    funding_fee_rate: "0x7d0", // 2000
+  });
+  session.channelId = channel_id;
+
+  const signedTx = await signVaultFundingTx({
+    ckbRpcUrl: config.ckbRpcUrl,
+    unsignedTx: unsigned_funding_tx,
+    vault: config.vault,
+    pathFlag: 1, // session path
+    privateKeyHex: config.sessionPrivateKey,
+  });
+  await submitSignedFundingTx(config.nodeUrl, channel_id, signedTx);
+
+  const deadline = Date.now() + CHANNEL_READY_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const channels = await listChannels(config.nodeUrl, config.peerPubkey);
+    const channel = channels.find((c) => c.channel_id === channel_id);
+    if (channel?.state.state_name === "ChannelReady") {
+      session.status = "open";
+      return session;
+    }
+    await sleep(CHANNEL_READY_POLL_INTERVAL_MS);
+  }
+  // Left as "pending" rather than thrown - the channel may still complete
+  // shortly after this returns, and pay() already tolerates "pending".
   return session;
 }
 
@@ -93,15 +163,56 @@ export async function pay(sessionId: string, invoice: string): Promise<PaymentRe
 }
 
 /**
- * TODO(research): should call `shutdown_channel` and poll until the
- * settlement transaction confirms on-chain, returning funds to the vault
- * (owner path). For now this is a STUB that just marks the session closed
- * locally.
+ * Cooperatively closes the session's channel via `shutdown_channel`,
+ * settling the channel balance to the OWNER's standard
+ * secp256k1_blake160_sighash_all address (args = the owner pubkey hash
+ * already committed in the vault args) - fnn only supports that lock as a
+ * close_script for now. Polls `list_channels` (include_closed) until the
+ * channel reaches `Closed`, then marks the session closed. Throws on
+ * timeout rather than lying about the close having completed.
  */
 export async function closeSession(sessionId: string): Promise<void> {
   const session = getSessionOrThrow(sessionId);
-  session.status = "closed";
-  queues.delete(sessionId);
+
+  if (!session.channelId) {
+    // Nothing ever reached the chain - just tear down local state.
+    session.status = "closed";
+    queues.delete(sessionId);
+    configs.delete(sessionId);
+    return;
+  }
+
+  const config = configs.get(sessionId);
+  if (!config) {
+    throw new Error(`No stored config for session: ${sessionId}`);
+  }
+  const { ownerAuthHash } = parseVaultArgs(config.vault.args);
+
+  await shutdownChannel(session.nodeUrl, {
+    channel_id: session.channelId,
+    close_script: {
+      code_hash: SECP256K1_BLAKE160_CODE_HASH,
+      hash_type: "type",
+      args: ownerAuthHash,
+    },
+    fee_rate: "0x3e8", // 1000 shannons/KW - the close tx has standard-size witnesses (signed by the nodes' own funding lock, not the vault)
+  });
+
+  const deadline = Date.now() + CHANNEL_CLOSED_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const channels = await listChannels(session.nodeUrl, config.peerPubkey, true);
+    const channel = channels.find((c) => c.channel_id === session.channelId);
+    if (channel?.state.state_name === "Closed") {
+      session.status = "closed";
+      queues.delete(sessionId);
+      configs.delete(sessionId);
+      return;
+    }
+    await sleep(CHANNEL_CLOSED_POLL_INTERVAL_MS);
+  }
+  throw new Error(
+    `Channel ${session.channelId} did not reach Closed within ${CHANNEL_CLOSED_TIMEOUT_MS}ms (session left as-is)`,
+  );
 }
 
 export function getStatus(sessionId: string): SessionStatus {

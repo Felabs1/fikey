@@ -9,5 +9,6 @@ export type {
   SessionConfig,
   SessionStatus,
   SessionState,
+  VaultRef,
   PaymentResult,
 } from "@fikey/session";

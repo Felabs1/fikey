@@ -7,9 +7,24 @@ resolved instead of deleting it, so the reasoning stays visible.
 
 ## Open questions
 
-- [ ] **`open_channel_with_external_funding` + custom lock script.
+- [x] **`open_channel_with_external_funding` + custom lock script.
       `(Phase 2 — standard-lock half CONFIRMED 2026-07-09; custom-lock half
-      INCONCLUSIVE/deferred 2026-07-09, proceeding to Phase 3 regardless)`**
+      CONFIRMED 2026-07-10 via the vault itself in Phase 4)`**
+
+      **RESOLVED (2026-07-10): custom locks work.** The question was finally
+      answered not with `always_success` but with the real thing: the vault
+      lock script itself (custom code_hash, `data2`, 78-byte args, spawn-based
+      ckb-auth verification) successfully funded a channel end-to-end via
+      `open_channel_with_external_funding` +
+      `funding_lock_script_cell_deps` + `submit_signed_funding_tx`, reaching
+      `ChannelReady` on both nodes with the funding tx confirmed on-chain
+      (channel `0x754bfc4c...`, funding outpoint `0x86bf41ed...:0`). Fiber
+      treats the funding lock as fully opaque — every failure along the way
+      was our own script's or client's bug, never a Fiber-side rejection of
+      the custom lock. See "Vault as external funding lock — live integration
+      findings (Phase 4)" below for the five bugs found and fixed getting
+      there. (The earlier `always_success` attempt below remains inconclusive
+      as written — it was infra-blocked, and is now moot.)
       Does Fiber's
       `open_channel_with_external_funding` RPC accept a funding output that uses
       our custom vault lock script, or does it assume a standard lock (e.g.
@@ -197,19 +212,80 @@ resolved instead of deleting it, so the reasoning stays visible.
       payments settle in ~125ms each when sent one-at-a-time, and before/after
       channel-balance deltas matched the sent amounts exactly (balance is the
       terminal-status ground truth — see the `HoldTlcTimeout` note below).
-- [ ] **`shutdown_channel` RPC shape + settlement confirmation.** What does
-      `closeSession` need to poll to know the on-chain settlement transaction
-      actually confirmed, versus the channel just being marked "closing"?
-- [ ] **On-chain "current time" source for session expiry.** The vault
+- [x] **`shutdown_channel` RPC shape + settlement confirmation (2026-07-10,
+      implemented + wire-confirmed).** Shape (from
+      `fiber-json-types/src/channel.rs::ShutdownChannelParams`, confirmed
+      live): `{ channel_id, close_script?, fee_rate?, force? }`, returns
+      null. `close_script` is where the channel balance settles and — per
+      fnn's own field docs — "only support secp256k1_blake160_sighash_all
+      script for now"; with `force: false` (default), `close_script` and
+      `fee_rate` must both be set. `closeSession()` settles to the OWNER's
+      standard secp address, whose args are exactly the owner pubkey hash
+      already committed in the vault args (no extra config needed).
+      Settlement confirmation: poll `list_channels` with
+      `include_closed: true` until the channel's `state_name` is `"Closed"`
+      (observed live: `ChannelReady` → `ShuttingDown` → `Closed`, ~2.5 min
+      cooperative close); at `Closed` the settlement tx is committed —
+      cross-verified on-chain via the indexer (settlement tx spends the
+      channel funding outpoint, pays the close_script; channel balance minus
+      ~528 shannons close fee at the default 1000 shannons/KW, which is
+      sufficient since close-tx witnesses are standard-size — signed by the
+      nodes' own funding lock, not the vault). Implemented in
+      `packages/session/src/channel-rpc.ts` (`shutdownChannel`,
+      `listChannels(includeClosed)`) and `session.ts` (`closeSession`,
+      throws on timeout rather than lying). Full-lifecycle verification
+      (create → open → close → on-chain settlement to owner) in
+      `docs/EXECUTION_PLAN.md` Phase 4, item 2.
+- [x] **On-chain "current time" source for session expiry (2026-07-09,
+      DECISION: document as known limitation, not fixed).** The vault
       script's session path reads a timestamp from a header dep
       (`load_header_by_index(0, Source::HeaderDep)`) and compares it to
-      `expiry_ms`. This works as a first pass but the _recency_ of that header
-      dep isn't validated — a signer could reference an old header with an
-      earlier timestamp to make an expired session look unexpired. Needs
-      hardening: either require the header dep to be within N blocks of the
-      transaction's declared `since`, or redesign around an absolute-timestamp
-      `since` requirement on the input itself instead of a header dep. Flagged
-      inline in `packages/vault-script/src/entry.rs`.
+      `expiry_ms`. The recency of that header dep isn't validated — a signer
+      could reference an old header with an earlier timestamp to make an
+      expired session look unexpired.
+
+      **Researched both mitigations this entry originally floated, and both
+      turn out not to actually close the gap:**
+        - *"Require the header dep within N blocks of the tx's declared
+          `since`"* — doesn't help. `since` (any flavor: absolute block,
+          absolute timestamp, or relative) is a **lower bound** enforced by
+          consensus ("cannot confirm before X") - it never proves anything
+          about how far the *real* current tip has advanced. An attacker
+          picks both the header dep *and* the `since` value; anchoring both
+          arbitrarily far in the past still satisfies "N blocks apart"
+          trivially, since nothing forces N blocks to have *really* elapsed
+          since now.
+        - *"Redesign around an absolute-timestamp `since` requirement on the
+          input instead of a header dep"* — same fundamental issue,
+          restated. `since` only gates *confirmation* timing (attacker-side
+          lower bound), it can't produce a value a script can trust as
+          "current time" any more than a header dep can.
+        - Checked the standard CKB **cheque lock**
+          (`ckb-sdk-rust::tx_builder::cheque`, `CHEQUE_CELL_SINCE`) as the
+          closest real-world analog (its own claim/refund deadline). It
+          doesn't solve this problem either — it sidesteps it: the "deadline"
+          is implemented as the *sender* gaining a new lower-bound-gated
+          reclaim right after a timeout, not as the *receiver's* claim right
+          being revoked. That's a materially different security property
+          (a new option appearing vs. an existing one being denied) and
+          confirms there's no clean native CKB primitive for the latter,
+          which is what our session-key revocation needs.
+      **Conclusion:** enforcing a hard, tamper-proof "reject after time X"
+      check purely from script logic is a structural limitation of CKB's
+      script model (no trusted current-time oracle inside the deterministic
+      VM), not something fixable with a quick tightening pass. A real fix
+      would need an actual trusted timestamp source (e.g. an oracle cell
+      updated by a mechanism outside this script's control) - out of scope
+      for the hackathon.
+      **Why this is an acceptable known limitation, not a critical flaw:**
+      `check_cap` (in `entry.rs`) runs independently of `check_not_expired`
+      and is fully sound regardless of this gap - even a session key that
+      bypasses expiry can never move more than `cap` shannons out of the
+      vault to a different lock. The blast radius of a leaked/misused
+      session key stays bounded by `cap` either way; this gap only affects
+      the *time* dimension of that bound, not the *amount* dimension.
+      Documented inline in `packages/vault-script/src/entry.rs` and here for
+      the Phase 5 honest writeup.
 - [x] **Invoice amount parsing for budget checks (2026-07-09, implemented +
       wire-confirmed).** Resolved via the node's own `parse_invoice` RPC
       (`fiber-lib::rpc::invoice`, params `{ invoice }`, result `{ invoice:
@@ -234,6 +310,129 @@ resolved instead of deleting it, so the reasoning stays visible.
       probably shouldn't call the node's RPC directly anyway (session-key
       material and payment orchestration likely belong in a backend relay, not
       fully client-side). Revisit once that backend piece is designed.
+
+## Vault as external funding lock — live integration findings (Phase 4)
+
+Getting `createSession()` from "typechecks" to "channel actually reaches
+`ChannelReady` funded by the vault" (2026-07-09/10) surfaced five real bugs,
+each root-caused from node logs + on-chain script exit codes, plus two
+operational learnings. Every failure manifested identically at the surface
+(channel holds `AwaitingChannelReady`, then silently disappears from
+`list_channels`; vault cell stays live) — the *only* way to tell them apart
+was the `TransactionScriptError` exit code in node1/node2's logs when the
+funding tx hit the CKB mempool. Recorded here in the order found:
+
+1. **A header dep can never be supplied on the external-funding path — the
+   expiry check must tolerate its absence (exit code 9,
+   `MissingHeaderDep`).** `submit_signed_funding_tx` verifies the signed tx
+   against the unsigned one and rejects ANY change outside witnesses
+   (`"Signed funding transaction raw data mismatch; only witnesses may
+   change for external funding"` — confirmed live by attempting to append a
+   tip header dep client-side before signing). Fiber's own funding-tx
+   builder has no idea a custom lock wants a header dep, so `header_deps`
+   is always `[]`. Since this flow is (currently) the only way the vault's
+   session path is ever exercised, hard-failing on a missing header dep
+   made the vault unusable for its core purpose. **Fix:** `entry.rs`
+   `check_not_expired` now treats a missing header dep as "can't check,
+   don't enforce" — expiry becomes best-effort, cap remains the binding
+   constraint (consistent with the already-documented header-dep-recency
+   limitation above: the *amount* dimension of the session's blast radius
+   is the sound one, the *time* dimension was already advisory).
+
+2. **Cap accounting must be scoped to the vault's own input group, not "all
+   foreign-lock outputs" (exit code 12, `CapExceeded`).** Fiber's
+   external-funding flow always has the channel peer co-contribute its own
+   reserve input (and take its own change back) in the SAME funding tx —
+   observed live: 2 inputs / 3 outputs, with node2's ~7,963 CKB change
+   counted by the old `check_cap` against a 300 CKB cap. **Fix:** leaving =
+   (sum of `Source::GroupInput` capacities) − (sum of outputs back to the
+   vault's own lock hash); other parties' cells are invisible to the check.
+   This is also just the semantically correct definition of a delegated
+   spending allowance.
+
+3. **ckb-auth's sighash zeros the ENTIRE lock field, path flag included
+   (exit code 10, `AuthFailed`).** `vault.ts`'s placeholder witness for
+   message computation kept `path_flag` as a real non-zero byte and only
+   zeroed the 65 signature bytes. `ckb_auth_rs::generate_sighash_all` zeros
+   all of `WitnessArgs.lock` (`temp[20..20+lock_length].fill(0)`) before
+   hashing. The Rust test harness had this right (`vec![0u8;
+   witness_lock_len]`); the TS port diverged. **Fix:** zero all 66 bytes in
+   the placeholder; the real witness still carries the real path flag.
+
+4. **noble-curves v2 `sign()` prehashes with sha256 by default (exit code
+   10, `AuthFailed` — persisting after fix 3).** `@noble/curves` v2's
+   `secp256k1.sign(msg, key)` treats `msg` as an unhashed message and
+   signs `sha256(msg)` unless `prehash: false` is passed. Our `message` is
+   already the final blake2b-256 sighash that on-chain ckb-auth recovers
+   the pubkey over directly, so the recovered pubkey was garbage and
+   blake160 comparison failed. Isolated host-side without burning a live
+   attempt: sign a fixed 32-byte message as `vault.ts` does, recover over
+   the raw message the way ckb-auth does → wrong pubkey; recover over
+   `sha256(message)` → correct pubkey; `prehash: false` → correct pubkey
+   over the raw message. **Fix:** `secp256k1.sign(message, key, { format:
+   "recovered", prehash: false })` in `vault.ts`. Note the TS signing path
+   had never actually been validated on-chain before this — every earlier
+   live failure (exit 9, exit 12) aborted before `verify_auth` ran, and the
+   Phase 3 tests sign with the Rust `secp256k1` crate (which takes a
+   digest directly, no prehash concept). The very next live run after this
+   fix went straight to `ChannelReady` in ~90s.
+
+5. **A vault that has been spent from before has MULTIPLE cells under the
+   same lock, and Fiber's builder will collect several of them into one
+   funding tx — the sighash must cover the whole input group (exit code 10,
+   `AuthFailed`, found 2026-07-10 during the closeSession lifecycle
+   test).** Every funding tx returns the vault's change to the vault's own
+   lock, so from the second session onward the vault is a multi-UTXO
+   wallet. Observed live: Fiber's funding builder pulled BOTH vault cells
+   (a ~150 CKB change cell + the fresh 400 CKB cell) into one tx as inputs
+   0 and 1. Same-lock inputs form one script group with ONE signature in
+   the group's first witness slot — and `generate_sighash_all` hashes the
+   first group witness (lock zeroed) PLUS every remaining group witness
+   verbatim (length-prefixed), plus any witnesses beyond the input count.
+   `vault.ts` originally assumed a single vault input and hashed only the
+   first witness → message mismatch. Root-caused WITHOUT node logs by
+   re-calling `open_channel_with_external_funding` and dumping the unsigned
+   tx (2 vault inputs visible immediately). **Fix (client-side only, no
+   redeploy):** find ALL vault input indices, sign into the first slot,
+   and hash the remaining group witness slots exactly as they will be
+   submitted (Fiber's own placeholders, left untouched). The next run also
+   had two vault inputs and went straight to `ChannelReady`. Bonus
+   confirmation: the GroupInput-scoped cap check (fix 2) handled the
+   multi-input case correctly by construction (550 CKB in − 300 CKB change
+   = 250 CKB leaving, under the 300 CKB cap).
+
+Operational learnings from the same debugging arc:
+
+- **Incomplete open attempts reserve the funding cell on BOTH nodes.** A
+  failed/abandoned `open_channel_with_external_funding` leaves the
+  designated funding lock's cells reserved (later attempts fail with
+  "capacity not enough" even though `get_live_cell` says live).
+  `abandon_channel` must be called on the initiating node AND the peer —
+  each tracks its own channel state independently, and the peer's
+  reservation survives an initiator-side abandon. (Peer-side stuck attempts
+  eventually self-clean via "Abort funding on timeout", but that takes
+  minutes.)
+
+- **Fiber's funding fee estimate assumes standard-size (65-byte lock)
+  witnesses.** The vault's witness lock is 66 bytes (path flag +
+  signature), making the built tx fall exactly 1 shannon short of the
+  network minimum fee rate (`PoolRejectedTransactionByMinFeeRate`, 842 vs
+  843 required — confirmed live). Fixed by passing the optional
+  `funding_fee_rate` param (2000 shannons/KW, double the 1000 minimum) in
+  `openChannelWithExternalFunding`.
+
+- **Redeploy hygiene:** each vault-script behavior fix means a new
+  code_hash (data2 = exact binary hash), a fresh funded vault cell with the
+  new code_hash, and updated `funding_lock_script_cell_deps`. Current
+  deployment: `code_hash
+  0x55b94fe60af6576e0ccf168dfe3721436eb384aefe18a9c23708f00d8148c32c`
+  (`data2`), deploy tx
+  `0x3ada53ced9686aa4a297dc55b1750b685d312c5c6de455e1ecd6bfa002b57b27:0` —
+  full supersession history in `docs/EXECUTION_PLAN.md` Phase 3, item 2.
+  Fixes 1–2 are covered by two new Rust integration tests
+  (`session_spend_with_no_header_dep_succeeds_under_cap`,
+  `session_spend_ignores_unrelated_foreign_output_capacity`); 6/6 pass
+  against the deployed binary.
 
 ## Fiber node behavior notes
 

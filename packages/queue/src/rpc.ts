@@ -36,7 +36,8 @@ export interface PaymentCommandResult {
 
 let nextId = 1;
 
-async function callRpc<T>(nodeUrl: string, method: string, params: unknown[]): Promise<T> {
+/** Exported for reuse by other Fiber JSON-RPC callers outside this package (e.g. @fikey/session's channel-lifecycle RPCs). */
+export async function callRpc<T>(nodeUrl: string, method: string, params: unknown[]): Promise<T> {
   const response = await fetch(nodeUrl, {
     method: "POST",
     headers: { "content-type": "application/json" },

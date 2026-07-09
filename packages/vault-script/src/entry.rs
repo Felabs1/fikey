@@ -37,12 +37,40 @@ pub fn run() -> Result<(), Error> {
 
 /// Uses the timestamp of the first header dep as a stand-in "current time".
 ///
-/// CAVEAT (see docs/RESEARCH.md "on-chain current time source"): the
-/// recency of this header dep is NOT validated here, so a signer could pick
-/// an old header with an earlier timestamp to make an expired session look
-/// unexpired. This needs hardening before real funds depend on it.
+/// KNOWN LIMITATION, accepted by design (see docs/RESEARCH.md "on-chain
+/// current time source" for the full reasoning): the recency of this header
+/// dep is NOT validated, so a signer could pick an old header with an
+/// earlier timestamp to make an expired session look unexpired. Researched
+/// whether `since` (any flavor) could close this gap - it can't: `since` is
+/// only ever a consensus-enforced lower bound ("not before"), never proof of
+/// how far the real chain tip has advanced, so nothing stops an attacker
+/// from anchoring both a header dep and a `since` value arbitrarily far in
+/// the past. There is no trusted current-time oracle available to a
+/// deterministic CKB script, and the standard CKB cheque lock's own
+/// claim/refund deadline sidesteps the same problem rather than solving it
+/// (a new right appears after a timeout, rather than an existing one being
+/// revoked). This is a structural limitation of the script model, not an
+/// oversight - accepted for hackathon scope because `check_cap` below is
+/// fully independent of this check and remains sound regardless: even if
+/// expiry is bypassed, a session key can never move more than `cap`
+/// shannons out of the vault. The gap only affects the *time* dimension of
+/// the session's blast radius, not the *amount* dimension.
+///
+/// A missing header dep is treated as "unable to check" rather than a hard
+/// failure: confirmed live against Fiber's `open_channel_with_external_
+/// funding` / `submit_signed_funding_tx` flow that a header dep can never be
+/// supplied there at all (Fiber's own funding-tx builder has no way to know
+/// a custom funding lock needs one, and `submit_signed_funding_tx` rejects
+/// any modification to the raw transaction beyond witnesses - see
+/// docs/RESEARCH.md). Hard-failing here would make the vault permanently
+/// unusable as an external funding lock, which is its core purpose. Cap
+/// enforcement (below) is unaffected and remains the binding constraint on
+/// this path.
 fn check_not_expired(vault_args: &VaultArgs) -> Result<(), Error> {
-    let header = load_header(0, Source::HeaderDep).map_err(|_| Error::MissingHeaderDep)?;
+    let header = match load_header(0, Source::HeaderDep) {
+        Ok(header) => header,
+        Err(_) => return Ok(()),
+    };
     let now_ms: u64 = header.raw().timestamp().unpack();
     if now_ms >= vault_args.expiry_ms {
         return Err(Error::SessionExpired);
@@ -50,25 +78,47 @@ fn check_not_expired(vault_args: &VaultArgs) -> Result<(), Error> {
     Ok(())
 }
 
-/// Sums capacity on every output whose lock differs from this vault's own
-/// lock (i.e. capacity actually leaving the vault) and checks it against
-/// `cap`. Change back to the vault's own lock is unrestricted.
+/// Measures capacity leaving the vault as (vault's own input capacity) -
+/// (vault's own change output capacity), scoped strictly to this vault's own
+/// cells via Source::GroupInput - NOT "every output with a foreign lock".
+///
+/// The naive "sum foreign-lock outputs" version was tried first and found
+/// live to be wrong: Fiber's external-funding flow always has the channel
+/// peer co-contribute its own input (and get its own unrelated change back)
+/// in the SAME transaction, so any accounting based on "foreign lock in this
+/// tx" also counts the peer's own money as if it had left the vault -
+/// observed live as a spurious CapExceeded when a co-signing peer's ~8000
+/// CKB change was counted against a 300 CKB cap. Scoping to GroupInput (this
+/// script's own input group) sidesteps that entirely: it only cares how much
+/// of the vault's OWN capacity failed to come back to the vault's own lock,
+/// regardless of what else is bundled into the same transaction. See
+/// docs/RESEARCH.md "vault used as an external funding lock".
 fn check_cap(vault_args: &VaultArgs) -> Result<(), Error> {
     let own_lock_hash = load_script_hash()?;
 
-    let mut leaving: u128 = 0;
+    let mut vault_input_capacity: u128 = 0;
+    for index in 0.. {
+        match load_cell_capacity(index, Source::GroupInput) {
+            Ok(capacity) => vault_input_capacity = vault_input_capacity.saturating_add(capacity as u128),
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let mut vault_change_capacity: u128 = 0;
     for index in 0.. {
         let lock_hash = match load_cell_lock_hash(index, Source::Output) {
             Ok(hash) => hash,
             Err(ckb_std::error::SysError::IndexOutOfBound) => break,
             Err(err) => return Err(err.into()),
         };
-        if lock_hash != own_lock_hash {
+        if lock_hash == own_lock_hash {
             let capacity = load_cell_capacity(index, Source::Output)?;
-            leaving = leaving.saturating_add(capacity as u128);
+            vault_change_capacity = vault_change_capacity.saturating_add(capacity as u128);
         }
     }
 
+    let leaving = vault_input_capacity.saturating_sub(vault_change_capacity);
     if leaving > vault_args.cap {
         return Err(Error::CapExceeded);
     }

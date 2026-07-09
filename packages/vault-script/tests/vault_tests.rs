@@ -328,6 +328,7 @@ fn run_spend(
     path_flag: u8,
     signing_key: &SecretKey,
     output_capacity: u64,
+    extra_foreign_output_capacities: &[u64],
     header_timestamp_ms: Option<u64>,
 ) -> Result<Cycle, ckb_error::Error> {
     let input_out_point = setup.context.create_cell(
@@ -352,6 +353,31 @@ fn run_spend(
         .output_data(Bytes::new().pack())
         .cell_dep(setup.vault_dep.clone())
         .cell_dep(setup.ckb_auth_dep.clone());
+
+    // Change back to the vault's own lock for whatever isn't sent to
+    // `output` above. Lets check_cap's GroupInput-scoped "leaving" equal
+    // `output_capacity` exactly (matching this suite's existing pass/fail
+    // thresholds) while actually exercising the change-output-exclusion path,
+    // instead of leaving the whole INPUT_CAPACITY permanently unaccounted.
+    let change_capacity = INPUT_CAPACITY - output_capacity;
+    tx_builder = tx_builder
+        .output(
+            CellOutput::new_builder()
+                .capacity(change_capacity)
+                .lock(setup.vault_lock.clone())
+                .build(),
+        )
+        .output_data(Bytes::new().pack());
+
+    // Extra foreign-lock outputs that never came from the vault's own input
+    // - mimics a co-signing peer's own unrelated change (see
+    // session_spend_ignores_unrelated_foreign_output_capacity below). Must
+    // NOT count toward check_cap's "leaving" figure.
+    for &capacity in extra_foreign_output_capacities {
+        tx_builder = tx_builder
+            .output(CellOutput::new_builder().capacity(capacity).lock(other_lock()).build())
+            .output_data(Bytes::new().pack());
+    }
 
     if let Some(timestamp_ms) = header_timestamp_ms {
         let header = HeaderBuilder::default().timestamp(timestamp_ms).build();
@@ -410,7 +436,7 @@ fn run_spend(
 fn owner_reclaim_succeeds() {
     let mut setup = setup(1_000_000_000, u64::MAX); // cap/expiry irrelevant on the owner path
     let owner_key = setup.owner_key;
-    let result = run_spend(&mut setup, 0, &owner_key, INPUT_CAPACITY - 1_000, None);
+    let result = run_spend(&mut setup, 0, &owner_key, INPUT_CAPACITY - 1_000, &[], None);
     result.expect("owner reclaim should succeed regardless of cap/expiry");
 }
 
@@ -425,6 +451,7 @@ fn session_spend_under_cap_succeeds() {
         1,
         &session_key,
         cap as u64 - 1, // under cap
+        &[],
         Some(1_000_000_000_000), // well before expiry
     );
     result.expect("session spend under cap and before expiry should succeed");
@@ -441,6 +468,7 @@ fn session_spend_over_cap_fails() {
         1,
         &session_key,
         cap as u64 + 1_000_000, // over cap
+        &[],
         Some(1_000_000_000_000),
     );
     assert!(result.is_err(), "session spend over cap should fail, got {result:?}");
@@ -457,7 +485,62 @@ fn session_spend_after_expiry_fails() {
         1,
         &session_key,
         cap as u64 - 1, // under cap - only expiry should cause the failure
+        &[],
         Some(expiry_ms), // header timestamp >= expiry_ms
     );
     assert!(result.is_err(), "session spend after expiry should fail, got {result:?}");
+}
+
+/// Confirmed live (docs/RESEARCH.md "vault used as an external funding
+/// lock"): Fiber's `submit_signed_funding_tx` rejects any change to the raw
+/// transaction beyond witnesses, so a header dep can never be supplied on
+/// this path - the only way check_not_expired ever runs in practice today.
+/// A missing header dep must be treated as "can't check" rather than a hard
+/// failure, or the vault would be permanently unusable as a funding lock.
+/// Cap enforcement alone still bounds the spend.
+#[test]
+fn session_spend_with_no_header_dep_succeeds_under_cap() {
+    let cap = 1_000_000_000u128;
+    let expiry_ms = 1_000_000_000_000u64; // already "expired" by wall-clock terms - shouldn't matter
+    let mut setup = setup(cap, expiry_ms);
+    let session_key = setup.session_key;
+    let result = run_spend(
+        &mut setup,
+        1,
+        &session_key,
+        cap as u64 - 1, // under cap
+        &[],
+        None, // no header dep at all
+    );
+    result.expect("session spend under cap with no header dep should succeed (expiry unchecked)");
+}
+
+/// Confirmed live (docs/RESEARCH.md "vault used as an external funding
+/// lock"): Fiber's external-funding flow always bundles a co-signing peer's
+/// own unrelated output (its own change) into the same transaction. The old
+/// check_cap summed ALL foreign-lock output capacity as "leaving the vault",
+/// which wrongly counted that unrelated capacity too - observed live as a
+/// spurious CapExceeded (a peer's own ~8000 CKB change counted against a 300
+/// CKB cap). The fixed, GroupInput-scoped check_cap must ignore output
+/// capacity that never came from the vault's own input, regardless of how
+/// large it is.
+#[test]
+fn session_spend_ignores_unrelated_foreign_output_capacity() {
+    let cap = 1_000_000_000u128; // 10 CKB
+    let expiry_ms = 2_000_000_000_000u64;
+    let mut setup = setup(cap, expiry_ms);
+    let session_key = setup.session_key;
+
+    let peer_output_capacity = 100_000 * 100_000_000u64; // 100,000 CKB - dwarfs cap, would have failed under the old logic
+    let result = run_spend(
+        &mut setup,
+        1,
+        &session_key,
+        cap as u64 - 1, // vault's own leaving, under cap
+        &[peer_output_capacity],
+        Some(1_000_000_000_000),
+    );
+    result.expect(
+        "session spend under the vault's own cap should succeed even with a large unrelated foreign output present",
+    );
 }
