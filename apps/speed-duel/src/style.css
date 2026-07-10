@@ -1,0 +1,134 @@
+/* Speed Duel game-specific styles - built on Fikey Kit tokens.
+   Uses only real kit.css custom properties (--fk-line, --fk-inset, --fk-live,
+   --fk-danger, --fk-font-mono, etc.) - no invented token names. */
+
+.sd-arena {
+  border-radius: var(--fk-radius);
+  border: 1px solid var(--fk-line);
+  background: var(--fk-inset);
+  min-height: 200px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 14px;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background 0.15s var(--fk-ease), border-color 0.15s var(--fk-ease);
+  text-align: center;
+  padding: 22px;
+}
+
+/* The passage - monospace so per-character highlighting never reflows. */
+.sd-passage {
+  font-family: var(--fk-font-mono);
+  font-size: 20px;
+  line-height: 1.5;
+  letter-spacing: 0.01em;
+  word-break: break-word;
+}
+
+.sd-hit { color: var(--fk-live); }
+.sd-pending { color: var(--fk-text-faint); }
+
+/* A near-invisible input: it only exists to capture keystrokes; the visible
+   feedback is the highlighted passage above it. */
+.sd-input {
+  font-family: var(--fk-font-mono);
+  font-size: 15px;
+  text-align: center;
+  color: var(--fk-text-dim);
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--fk-line);
+  outline: none;
+  padding: 6px 4px;
+  caret-color: var(--fk-live);
+}
+
+.sd-input:disabled {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Two stacked race bars: ghost (top) and player (bottom). */
+.sd-race {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sd-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--fk-surface-2);
+  overflow: hidden;
+}
+
+.sd-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  transition: width 0.08s linear;
+}
+
+.sd-fill-player { background: var(--fk-live); }
+.sd-fill-ghost { background: var(--fk-text-faint); }
+
+.sd-timer {
+  font-family: var(--fk-font-mono);
+  font-size: 13px;
+  color: var(--fk-text-dim);
+}
+
+.sd-sub {
+  color: var(--fk-text-dim);
+  font-size: 14px;
+  min-height: 18px;
+}
+
+/* --- States --------------------------------------------------------------- */
+
+.sd-arena--idle .sd-passage {
+  font-family: var(--fk-font);
+  font-size: 18px;
+  color: var(--fk-text-dim);
+}
+
+.sd-arena--armed {
+  border-color: var(--fk-line-strong);
+  background: linear-gradient(160deg, rgba(116, 198, 157, 0.08), rgba(255, 255, 255, 0.02));
+}
+
+.sd-arena--error {
+  border-color: var(--fk-danger);
+  background: linear-gradient(160deg, rgba(217, 128, 128, 0.14), rgba(255, 255, 255, 0.02));
+}
+
+.sd-arena--win {
+  border-color: var(--fk-line-strong);
+  background: linear-gradient(160deg, rgba(116, 198, 157, 0.16), rgba(255, 255, 255, 0.03));
+}
+
+.sd-arena--win .sd-passage {
+  color: var(--fk-live);
+}
+
+.sd-arena--loss {
+  border-color: var(--fk-danger);
+  background: linear-gradient(160deg, rgba(217, 128, 128, 0.10), rgba(255, 255, 255, 0.02));
+}
+
+.sd-arena--loss .sd-sub {
+  color: var(--fk-danger);
+}
+
+/* Footer hairline under the panel */
+.sd-foot {
+  margin-top: 18px;
+  text-align: center;
+  color: var(--fk-text-faint);
+  font-size: 12.5px;
+}
+
+.sd-foot a { color: var(--fk-text-dim); }
