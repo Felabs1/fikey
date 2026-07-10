@@ -247,7 +247,7 @@ export function createRowList(): RowList {
 
 export interface ButtonOptions {
   label: string;
-  variant?: "gradient" | "ghost" | "danger" | "default";
+  variant?: "primary" | "ghost" | "danger" | "default";
   large?: boolean;
   small?: boolean;
   onClick?: (event: MouseEvent) => void;
@@ -375,7 +375,7 @@ export function requestApproval(request: ApprovalRequest): Promise<boolean> {
 
     const actions = el("div", "fk-modal-actions");
     actions.append(createButton({ label: "Deny", variant: "ghost", onClick: () => finish(false) }));
-    actions.append(createButton({ label: "Approve", variant: "gradient", onClick: () => finish(true) }));
+    actions.append(createButton({ label: "Approve", variant: "primary", onClick: () => finish(true) }));
     panel.body.append(actions);
 
     panel.body.append(

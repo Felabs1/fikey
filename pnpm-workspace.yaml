@@ -3,6 +3,7 @@
 packages:
   - "packages/queue"
   - "packages/kit"
+  - "packages/connect"
   - "packages/session"
   - "packages/sdk"
   - "apps/*"

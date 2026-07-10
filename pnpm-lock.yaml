@@ -10,18 +10,12 @@ importers:
 
   apps/arcade:
     dependencies:
-      '@ckb-ccc/core':
-        specifier: ^1.16.1
-        version: 1.16.1(typescript@5.9.3)
+      '@fikey/connect':
+        specifier: workspace:*
+        version: link:../../packages/connect
       '@fikey/kit':
         specifier: workspace:*
         version: link:../../packages/kit
-      '@fikey/sdk':
-        specifier: workspace:*
-        version: link:../../packages/sdk
-      '@noble/curves':
-        specifier: ^2.2.0
-        version: 2.2.0
     devDependencies:
       typescript:
         specifier: ^5.5.0
@@ -52,6 +46,37 @@ importers:
       '@types/node':
         specifier: ^24.0.0
         version: 24.13.3
+      typescript:
+        specifier: ^5.5.0
+        version: 5.9.3
+
+  apps/wallet:
+    dependencies:
+      '@ckb-ccc/core':
+        specifier: ^1.16.1
+        version: 1.16.1(typescript@5.9.3)
+      '@fikey/connect':
+        specifier: workspace:*
+        version: link:../../packages/connect
+      '@fikey/kit':
+        specifier: workspace:*
+        version: link:../../packages/kit
+      '@fikey/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@noble/curves':
+        specifier: ^2.2.0
+        version: 2.2.0
+    devDependencies:
+      typescript:
+        specifier: ^5.5.0
+        version: 5.9.3
+      vite:
+        specifier: ^5.4.0
+        version: 5.4.21(@types/node@24.13.3)
+
+  packages/connect:
+    devDependencies:
       typescript:
         specifier: ^5.5.0
         version: 5.9.3

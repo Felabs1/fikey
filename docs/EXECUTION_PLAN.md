@@ -300,52 +300,69 @@ Last of the build phases because it composes all prior ones.
 ## Phase 6 — Product experience (added 2026-07-10: remote, consumer-facing)
 
 Goal: judges (and any visitor with the link) experience Fikey the way a
-player would — wallet, one approval popup, a playable game with instant
-per-round micro-payments, cash out — with zero developer jargon and without
-running anything locally. Decisions made with the user: reaction/quick-draw
-game; UI built as a reusable "Fikey Kit" (the embeddable SDK-UI story, like
-Cartridge's controller); app/relay hostable on Render, fnn nodes on a small
-VPS (Render's HTTP-only ingress + ephemeral-by-default disks are a bad fit
-for a stateful P2P node whose disk IS channel money) — tunnel from the dev
-machine as the fallback for the judging window.
+player would — wallet, one approval, a playable game with instant per-round
+micro-payments, cash out — with zero developer jargon and without running
+anything locally.
 
-- [x] **Fikey Kit**: small opinionated UI layer (design tokens + vanilla
-      TS/CSS components). No framework - consistent with the repo,
-      embeddable by any game. **DONE (2026-07-10), user-approved via visual
-      preview** (`packages/kit/preview.html`). Design language taken from
-      user-supplied reference mockups: glassmorphic wallet panel over a
-      dark stage with ambient glows, cyan→violet→orchid gradient accents,
-      Space Grotesk display type. Components: panel shell (logo badge +
-      close), Connect→Approve→Play→Cash-out stepper, feature tile with big
-      amount display, stat tiles, row list, gradient CTA buttons, status
-      pill, budget bar, session-approval modal, toasts, status feed (renders
-      the SDK's onProgress as a ticked checklist). All tokens in one `:root`
-      block; user-facing copy speaks CKB and plain language, never
-      shannons/invoices/channels.
-- [ ] **Real wallet flow**: in-browser owner+session keygen (replacing the
-      stub), localStorage persistence, and a vault-provisioning ("demo
-      faucet") endpoint that creates + funds a per-user vault on testnet
-      with THAT user's keys in the args - every visitor gets their own
-      genuinely non-custodial vault.
-- [x] **RPC relay backend**: one small service that serves the built app and
-      proxies ONLY a whitelist of the ~8 RPC methods the app needs to
-      node1/node2/CKB (never expose raw node RPC publicly - it controls the
-      node's funds), plus the faucet endpoint. **DONE + VERIFIED LIVE
-      (2026-07-10)** - `apps/relay` (zero-dependency node:http server +
-      @ckb-ccc/core for the faucet). Verified: allowed methods pass through,
-      `open_channel` and `send_transaction` correctly 403'd,
-      `/api/provision-vault` created a real 400 CKB vault on-chain
-      (`0x3298c97a...:0`) for a freshly generated keypair with a real 2h
-      expiry, 60s/IP rate limit returns 429. Env-configurable (PORT,
-      FIBER_NODE_URL, FIBER_RECEIVER_URL, CKB_RPC_URL, FAUCET_KEY_FILE,
-      APP_DIST for static hosting) - the single deployable unit for Phase 6
-      item 5.
-- [ ] **The game**: reaction/quick-draw built on the Kit - each attempt costs
-      0.1 CKB paid over Fiber in real time, live budget bar draining,
-      cash-out with an explorer link to the real settlement tx.
-- [ ] **Deploy**: runbook + config for VPS (nodes + relay) and/or Render
-      (app/relay), with tunnel fallback. User provisions the machine; code
-      and runbook come from this phase.
+**ARCHITECTURE PIVOT (2026-07-10, user direction):** move from "demo app
+that imports the SDK directly" to a **Cartridge-style iframe keychain**. The
+wallet is now its own app at its own origin (`apps/wallet`), embedded
+cross-origin as an iframe so the browser isolates its keys from any game.
+Games embed `@fikey/connect` (a tiny postMessage SDK) — they render a
+Connect button, request a session, and pay invoices, and **never see keys**.
+Funding switched to **self-custodial external-faucet**: the user funds their
+own owner address (public Nervos testnet faucet), and the keychain builds the
+vault-creation tx signed by the owner key in-browser (relay faucet demoted to
+an optional dev top-up). UI restyled to **NOIR** (monochrome, minimal — the
+earlier glassmorphic kit was rejected as looking "AI-coded"). Full developer
+integration guide written at `docs/INTEGRATION.md`.
+
+- [x] **Fikey Kit** (`packages/kit`): framework-free UI component layer.
+      **DONE, restyled to NOIR (2026-07-10)** after the first glassmorphic
+      pass was rejected. Monochrome/minimal design: near-black stage,
+      bone-white text, hairline borders, no gradients/glow/glass, faint
+      signal colors only. Components: panel shell, stepper, feature tile +
+      big amount, stat tiles, row list, buttons, status pill, budget bar,
+      approval modal, toasts, status feed. One `:root` token block; all
+      user-facing copy speaks CKB, never shannons/invoices/channels.
+- [x] **`@fikey/connect`** (new package): the embeddable integration SDK a
+      game installs. Renders + controls the keychain iframe, speaks the
+      postMessage protocol (`src/protocol.ts`), exposes
+      `connect/getAccount/startSession/pay/cashOut/on`. **DONE, typechecks +
+      builds.** Keys never cross the boundary — only address, session status,
+      pay results.
+- [x] **Keychain wallet** (`apps/wallet`, own origin :5175): real in-browser
+      owner+session keygen (WebCrypto, localStorage in the wallet origin so
+      games can't read them), the NOIR connect/fund/approve/cash-out screens,
+      the postMessage handler, and **self-custodial funding** — builds the
+      vault-creation tx from the user's own balance (owner-signed) rather
+      than an operator faucet. Fund screen offers the external Nervos faucet
+      + an optional instant dev top-up. **DONE, typechecks + builds; pending
+      user click-through of the full iframe flow.**
+- [x] **RPC relay backend** (`apps/relay`): zero-dep `node:http` service that
+      proxies ONLY a whitelist of RPC methods to node1/node2/CKB (raw node
+      RPC never exposed), serves the built keychain/game, and offers the
+      faucet + dev top-up. **DONE + VERIFIED LIVE (2026-07-10):** allowed
+      methods pass, `open_channel`/`send_transaction`-on-Fiber correctly
+      403'd, `send_transaction` on CKB L1 allowed (needed for owner-signed
+      vault creation; safe — permissionless mempool submit), `/api/topup`
+      sent 450 CKB on-chain to a fresh address, 60s/IP rate limits return
+      429. Env-configurable (PORT, FIBER_NODE_URL, FIBER_RECEIVER_URL,
+      CKB_RPC_URL, FAUCET_KEY_FILE, APP_DIST).
+- [x] **The game** (`apps/arcade`, :5174): Quick Draw reaction game,
+      **reworked as a true third-party integration** — uses only
+      `@fikey/connect` + `@fikey/kit`, no direct SDK/key access. Connect →
+      start session → play (each round: create invoice on the game's receiver
+      node, `fikey.pay`, arm the arena) → cash out with explorer link. Live
+      budget bar driven by wallet `session` events. **DONE, typechecks +
+      builds; pending user click-through.**
+- [x] **Integration docs** (`docs/INTEGRATION.md`): comprehensive
+      developer guide — mental model, quick start, full `@fikey/connect` API,
+      invoice/charging, the kit, external-faucet funding, operator hosting
+      guide, honest trust model. **DONE.**
+- [ ] **Deploy**: runbook + config for VPS (nodes + relay + keychain) and/or
+      Render (static app), with tunnel fallback. User provisions the machine;
+      code + runbook come from this phase.
 
 **Scope boundaries (stated to the user, kept honest in the pitch):**
 one-directional payments only (player→game; payouts/P2P are a designed

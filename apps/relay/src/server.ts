@@ -64,7 +64,10 @@ const FAUCET_KEY = loadFaucetKey();
 const FAUCET_VAULT_CAPACITY_CKB = 400n;
 const FAUCET_MAX_CAP_SHANNONS = 30_000_000_000n; // 300 CKB
 const FAUCET_COOLDOWN_MS = 60_000;
+const TOPUP_DEFAULT_CKB = 450n;
+const TOPUP_MAX_CKB = 600n;
 const lastProvisionByIp = new Map<string, number>();
+const lastTopupByIp = new Map<string, number>();
 
 // ---------------------------------------------------------------------------
 // RPC method allowlists
@@ -88,7 +91,11 @@ const RECEIVER_METHODS = new Set([
   "parse_invoice",
 ]);
 
-// Read-only L1 methods (funding-tx input resolution + settlement checks).
+// L1 methods. Mostly read-only (funding-tx input resolution + settlement
+// checks); send_transaction is included so the wallet can broadcast the
+// owner-signed vault-creation tx. send_transaction is a public, permissionless
+// mempool submission - unlike the Fiber node RPC, it grants no privilege over
+// the relay operator's funds, so exposing it is safe.
 const CKB_METHODS = new Set([
   "get_live_cell",
   "get_cells",
@@ -104,6 +111,8 @@ const CKB_METHODS = new Set([
   "get_indexer_tip",
   "get_fee_rate_statistics",
   "estimate_cycles",
+  "send_transaction",
+  "test_tx_pool_accept",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -272,6 +281,57 @@ async function provisionVault(req: IncomingMessage, res: ServerResponse): Promis
 }
 
 // ---------------------------------------------------------------------------
+// Instant top-up (testnet dev convenience) - transfers CKB to an address so
+// the wallet's owner can fund itself without waiting on the public faucet.
+// Testnet only; guardrailed by amount cap + per-IP cooldown. The real,
+// documented funding path is the external faucet.
+// ---------------------------------------------------------------------------
+
+async function topup(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  if (!FAUCET_KEY) {
+    send(res, 503, { error: "faucet not configured (FAUCET_KEY_FILE unset)" });
+    return;
+  }
+  const ip = req.socket.remoteAddress ?? "unknown";
+  if (Date.now() - (lastTopupByIp.get(ip) ?? 0) < FAUCET_COOLDOWN_MS) {
+    send(res, 429, { error: "one top-up per minute per IP - try again shortly" });
+    return;
+  }
+
+  let body: { address?: string; amountCkb?: number };
+  try {
+    body = JSON.parse(await readBody(req)) as typeof body;
+  } catch {
+    send(res, 400, { error: "invalid JSON" });
+    return;
+  }
+  if (typeof body.address !== "string" || !body.address.startsWith("ckt")) {
+    send(res, 400, { error: "address must be a testnet (ckt...) address" });
+    return;
+  }
+  let amount = body.amountCkb ? BigInt(Math.round(body.amountCkb)) : TOPUP_DEFAULT_CKB;
+  if (amount <= 0n) amount = TOPUP_DEFAULT_CKB;
+  if (amount > TOPUP_MAX_CKB) amount = TOPUP_MAX_CKB;
+
+  try {
+    const client = new ccc.ClientPublicTestnet({ url: CKB_RPC_URL });
+    const signer = new ccc.SignerCkbPrivateKey(client, FAUCET_KEY);
+    const to = await ccc.Address.fromString(body.address, client);
+    const tx = ccc.Transaction.from({
+      outputs: [{ lock: to.script, capacity: ccc.fixedPointFrom(amount.toString(), 8) }],
+    });
+    await tx.completeInputsByCapacity(signer);
+    await tx.completeFeeBy(signer);
+    const txHash = await signer.sendTransaction(tx);
+    lastTopupByIp.set(ip, Date.now());
+    await client.waitTransaction(txHash);
+    send(res, 200, { txHash, amountCkb: amount.toString() });
+  } catch (error) {
+    send(res, 500, { error: `top-up failed: ${(error as Error).message}` });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Static app hosting (production)
 // ---------------------------------------------------------------------------
 
@@ -323,6 +383,7 @@ const server = createServer((req, res) => {
     if (url === "/rpc-receiver") return void proxyRpc(req, res, FIBER_RECEIVER_URL, RECEIVER_METHODS);
     if (url === "/ckb-rpc") return void proxyRpc(req, res, CKB_RPC_URL, CKB_METHODS);
     if (url === "/api/provision-vault") return void provisionVault(req, res);
+    if (url === "/api/topup") return void topup(req, res);
     send(res, 404, { error: "not found" });
     return;
   }

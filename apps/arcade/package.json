@@ -9,10 +9,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@fikey/sdk": "workspace:*",
-    "@fikey/kit": "workspace:*",
-    "@ckb-ccc/core": "^1.16.1",
-    "@noble/curves": "^2.2.0"
+    "@fikey/connect": "workspace:*",
+    "@fikey/kit": "workspace:*"
   },
   "devDependencies": {
     "typescript": "^5.5.0",

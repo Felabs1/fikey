@@ -1,39 +1,29 @@
 /**
- * Quick Draw - a consumer-facing arcade demo built on the Fikey session
- * wallet. The full player journey: Connect (real in-browser wallet) →
- * Approve (one popup, real on-chain vault) → Play (every round is a real
- * 0.1 CKB Fiber payment) → Cash out (real on-chain settlement to the
- * player's own address).
+ * Quick Draw - a demo CKB game that accepts Fikey session payments. It shows
+ * the third-party integration exactly as a real game would write it: install
+ * @fikey/connect, render a Connect button, request a session, and pay
+ * invoices. The game never touches keys, vaults, or channels - the embedded
+ * Fikey keychain (a separate origin) does all of that.
  */
 import "@fikey/kit/styles.css";
 import "./style.css";
 import {
-  createPanel, createHeading, createStepper, createTile, createStatTiles,
-  createRowList, createButton, createStatusPill, createBudgetBar,
-  createStatusFeed, requestApproval, toast, formatCkb, shortAddress,
+  createPanel, createHeading, createTile, createStatTiles, createButton,
+  createStatusPill, createBudgetBar, toast, formatCkb, shortAddress,
 } from "@fikey/kit";
-import { createSession, pay, closeSession, getStatus } from "@fikey/sdk";
-import { ensureWallet, type Wallet } from "./wallet.js";
-import { provisionVault, createInvoice, findSettlementTx } from "./backend.js";
+import { createFikeyConnect, type FikeySession } from "@fikey/connect";
 import { createArena } from "./game.js";
+import { createInvoice } from "./backend.js";
 
-// --- Game/operator config -------------------------------------------------
-// The game's own receiver node (it takes the payments). Players never see
-// or configure any of this.
+// --- Config ---------------------------------------------------------------
+// The game's own receiver node (it collects the payments) and the hosted
+// Fikey wallet origin. In production these are real URLs; in dev the wallet
+// is a separate Vite app on :5175 (a distinct origin, so it isolates keys).
+const WALLET_URL = import.meta.env.DEV ? "http://localhost:5175" : "/wallet";
 const RECEIVER_PUBKEY = "021ebbaf3ebe084ebfb0e8d4e2d2c578cb06ff68f86d4d2d4a2bbcf4d043a51b84";
-const SESSION_CAP = 30_000_000_000n; // 300 CKB - shown in the approval popup
-const SESSION_HOURS = 2;
-const FUNDING_AMOUNT = 25_000_000_000n; // 250 CKB (>= Fiber's stacked minimums, under cap)
 const ROUND_COST = 10_000_000n; // 0.1 CKB per round
-const EXPLORER = "https://pudge.explorer.nervos.org/transaction/";
 
-// --- App state --------------------------------------------------------------
-
-let wallet: Wallet;
-let sessionId: string | undefined;
-let spentInSession = 0n;
-let rounds = 0;
-let bestMs: number | undefined;
+const fikey = createFikeyConnect({ walletUrl: WALLET_URL, appName: "Quick Draw" });
 
 // --- Shell ------------------------------------------------------------------
 
@@ -43,126 +33,74 @@ heroTitle.className = "fk-h1";
 heroTitle.innerHTML = 'Quick Draw.<br /><span class="fk-accent-text">Pay per round. No popups.</span>';
 const heroSub = document.createElement("p");
 heroSub.className = "fk-sub";
-heroSub.textContent = "A reaction game where every round is a real on-network micro-payment - approved once, enforced on-chain.";
-const panel = createPanel({});
-const steps = createStepper([
-  { label: "Connect" },
-  { label: "Approve" },
-  { label: "Play", icon: "🎮" },
-  { label: "Cash out", icon: "↗" },
-]);
+heroSub.textContent = "A reaction game where every round is a real on-network micro-payment — approved once, enforced on-chain.";
+const panel = createPanel({ name: "Quick Draw", logo: "Q" });
 const foot = document.createElement("p");
 foot.className = "qd-foot";
-foot.textContent = "Runs on CKB testnet over Fiber Network. Your keys never leave this browser.";
+foot.textContent = "Runs on CKB testnet over Fiber. Your wallet and keys live in the Fikey keychain, not this game.";
 root.append(heroTitle, heroSub, panel.element, foot);
+
+let rounds = 0;
+let bestMs: number | undefined;
+let session: FikeySession | null = null;
+
+fikey.on("session", (data) => {
+  session = data as FikeySession;
+  budgetRefresh?.();
+});
+let budgetRefresh: (() => void) | undefined;
 
 // --- Screen: Connect --------------------------------------------------------
 
-async function showConnect(): Promise<void> {
-  steps.set(0);
-  const cta = createButton({
-    label: "Create my wallet",
-    variant: "gradient",
-    large: true,
-    onClick: async () => {
-      cta.disabled = true;
-      const { wallet: w, created } = await ensureWallet();
-      wallet = w;
-      toast(created ? "Wallet created - keys stay in this browser" : "Welcome back", { kind: "success" });
-      showApprove();
-    },
-  });
-
-  const existing = localStorage.getItem("fikey.wallet.v1");
-  if (existing) cta.textContent = "Continue";
-
+function showConnect(): void {
   panel.show(
-    steps.element,
-    createHeading("Your instant game wallet", "One approval, then every round pays itself in real time. Non-custodial - you can always reclaim your funds."),
-    cta,
+    createHeading("Play instantly", "Connect the Fikey wallet once, then every round pays itself in real time. Non-custodial — you can always reclaim your funds."),
+    createButton({
+      label: "Connect wallet",
+      variant: "primary",
+      large: true,
+      onClick: async () => {
+        try {
+          const account = await fikey.connect();
+          toast("Wallet connected", { kind: "success" });
+          showLobby(account.address);
+        } catch (error) {
+          toast((error as Error).message, { kind: "error" });
+        }
+      },
+    }),
   );
 }
 
-// --- Screen: Approve --------------------------------------------------------
+// --- Screen: Lobby (connected, no session yet) ------------------------------
 
-function showApprove(): void {
-  steps.set(1);
+function showLobby(address: string): void {
   const status = createStatusPill();
-  status.set("none", "No session", shortAddress(wallet.ownerAddress));
-
-  const cta = createButton({
-    label: "Start a session",
-    variant: "gradient",
-    large: true,
-    onClick: async () => {
-      const approved = await requestApproval({
-        appName: "Quick Draw",
-        cap: SESSION_CAP,
-        expiresAt: Date.now() + SESSION_HOURS * 3_600_000,
-        details: { Network: "CKB testnet", "Per-round cost": `${formatCkb(ROUND_COST)} CKB` },
-      });
-      if (!approved) {
-        toast("Session denied", { kind: "error" });
-        return;
-      }
-      cta.disabled = true;
-
-      const feed = createStatusFeed();
-      panel.show(
-        steps.element,
-        createHeading("Opening your session", "This takes a minute or two on testnet - your vault and payment channel are being created for real."),
-        feed.element,
-        status.element,
-      );
-      status.set("pending", "Opening", shortAddress(wallet.ownerAddress));
-
-      try {
-        feed.push("Creating your on-chain vault...");
-        const provisioned = await provisionVault({
-          ownerPubkeyHash: wallet.ownerPubkeyHash,
-          sessionPubkeyHash: wallet.sessionPubkeyHash,
-          capShannons: SESSION_CAP,
-          expiryMs: Date.now() + SESSION_HOURS * 3_600_000,
-        });
-
-        const session = await createSession({
-          nodeUrl: "/rpc",
-          ckbRpcUrl: "/ckb-rpc",
-          peerPubkey: RECEIVER_PUBKEY,
-          sessionPrivateKey: wallet.sessionPrivateKey,
-          vault: provisioned.vault,
-          fundingAmount: FUNDING_AMOUNT,
-          onProgress: (message) => feed.push(message),
-        });
-        if (session.status !== "open") throw new Error("The network is slow right now - session did not open in time");
-
-        sessionId = session.id;
-        spentInSession = 0n;
-        rounds = 0;
-        bestMs = undefined;
-        feed.done("Session ready - go play!");
-        toast("Session approved", { kind: "success" });
-        setTimeout(showPlay, 900);
-      } catch (error) {
-        toast((error as Error).message, { kind: "error", durationMs: 6000 });
-        showApprove();
-      }
-    },
-  });
-
+  status.set("closed", "Connected", shortAddress(address));
   panel.show(
-    steps.element,
-    createHeading("Approve a play session", "Quick Draw will ask for a spending limit. You approve once - the limit is enforced by the chain itself, not by trust."),
-    cta,
+    createHeading("Ready when you are", "Start a play session — you'll approve a spending limit once in your wallet, then play with zero prompts."),
+    createButton({
+      label: "Start a session",
+      variant: "primary",
+      large: true,
+      onClick: async () => {
+        try {
+          session = await fikey.startSession({ capCkb: 300, hours: 2, receiverPubkey: RECEIVER_PUBKEY });
+          toast("Session ready", { kind: "success" });
+          rounds = 0; bestMs = undefined;
+          showPlay(address);
+        } catch (error) {
+          toast((error as Error).message, { kind: "error", durationMs: 6000 });
+        }
+      },
+    }),
     status.element,
   );
 }
 
-// --- Screen: Play -------------------------------------------------------------
+// --- Screen: Play -----------------------------------------------------------
 
-function showPlay(): void {
-  steps.set(2);
-
+function showPlay(address: string): void {
   const tile = createTile({ eyebrow: "Quick Draw", badge: "LIVE", badgeLive: true, amountLabel: "Cost per round" });
   tile.amount.set(formatCkb(ROUND_COST), "CKB");
 
@@ -171,148 +109,82 @@ function showPlay(): void {
   const status = createStatusPill();
   const arena = createArena();
 
-  const refresh = () => {
-    const s = getStatus(sessionId!);
-    budget.set(s.remainingBudget, SESSION_CAP);
+  budgetRefresh = () => {
+    if (!session) return;
+    budget.set(BigInt(session.remaining), BigInt(session.cap));
     stats.set([
       { label: "Rounds", value: String(rounds) },
       { label: "Best time", value: bestMs === undefined ? "—" : `${bestMs} ms` },
-      { label: "Spent", value: `${formatCkb(spentInSession)} CKB` },
+      { label: "Spent", value: `${formatCkb(BigInt(session.spent))} CKB` },
     ]);
-    status.set(s.channelState === "open" ? "live" : "pending", "Session active", shortAddress(wallet.ownerAddress));
+    status.set("live", "Session active", shortAddress(address));
   };
+  budgetRefresh();
 
-  let playing = false;
+  let busy = false;
   const playRound = async () => {
-    if (playing || !sessionId) return;
-    playing = true;
+    if (busy) return;
+    busy = true;
     playBtn.disabled = true;
     try {
       arena.setIdle("Paying 0.1 CKB...");
       const invoice = await createInvoice(ROUND_COST, `quick-draw round ${rounds + 1}`);
-      const started = performance.now();
-      const result = await pay(sessionId, invoice);
-      if (result.status !== "Success") throw new Error(result.error ?? "payment failed");
-      const payMs = Math.round(performance.now() - started);
-      toast(`Paid in ${payMs} ms`, { kind: "success", amount: `−${formatCkb(ROUND_COST)} CKB` });
-      spentInSession += ROUND_COST;
+      const result = await fikey.pay({ invoice, amountCkb: 0.1 });
+      if (!result.ok) throw new Error(result.error ?? "payment failed");
+      toast(`Paid in ${result.ms} ms`, { kind: "success", amount: `−${formatCkb(ROUND_COST)} CKB` });
       rounds += 1;
-      refresh();
-
+      budgetRefresh?.();
       const outcome = await arena.play();
       if (outcome.kind === "scored" && (bestMs === undefined || outcome.ms < bestMs)) bestMs = outcome.ms;
-      refresh();
+      budgetRefresh?.();
     } catch (error) {
       toast((error as Error).message, { kind: "error", durationMs: 5000 });
       arena.setIdle("Pay 0.1 CKB to arm a round");
     } finally {
-      playing = false;
+      busy = false;
       playBtn.disabled = false;
     }
   };
 
-  const playBtn = createButton({ label: "Play a round", variant: "gradient", large: true, onClick: playRound });
-  const cashOutBtn = createButton({ label: "Cash out", variant: "ghost", onClick: showCashOut });
-
+  const playBtn = createButton({ label: "Play a round", variant: "primary", large: true, onClick: playRound });
+  const cashOutBtn = createButton({ label: "Cash out", variant: "ghost", onClick: () => cashOut(address) });
   const actions = document.createElement("div");
   actions.className = "fk-modal-actions";
   actions.append(cashOutBtn, playBtn);
 
-  refresh();
-  panel.show(steps.element, tile.element, arena.element, stats.element, budget.element, actions, status.element);
+  panel.show(tile.element, arena.element, stats.element, budget.element, actions, status.element);
 }
 
-// --- Screen: Cash out --------------------------------------------------------
+// --- Cash out ---------------------------------------------------------------
 
-function showCashOut(): void {
-  steps.set(3);
-
-  const available = FUNDING_AMOUNT - spentInSession;
-  const tile = createTile({ eyebrow: "Available", amountLabel: "" });
-  tile.amount.set(formatCkb(available), "CKB", "settles to your own address");
-
-  const rows = createRowList();
-  rows.set([
-    { label: "To", value: shortAddress(wallet.ownerAddress), mono: true },
-    { label: "Network fee", value: "< 0.0001 CKB" },
-    { label: "Arrives in", value: "~1-3 minutes" },
-  ]);
-
-  const status = createStatusPill();
-  status.set("live", "Session active", shortAddress(wallet.ownerAddress));
-
-  const back = createButton({ label: "Keep playing", variant: "ghost", onClick: showPlay });
-  const confirm = createButton({
-    label: "Confirm cash out",
-    variant: "gradient",
-    onClick: async () => {
-      confirm.disabled = true;
-      back.disabled = true;
-      const feed = createStatusFeed();
-      panel.show(
-        steps.element,
-        createHeading("Settling on-chain", "Cooperatively closing your payment channel and returning the balance to your address."),
-        feed.element,
-        status.element,
-      );
-      status.set("pending", "Settling", shortAddress(wallet.ownerAddress));
-      try {
-        await closeSession(sessionId!, (message) => feed.push(message));
-        feed.done("Settled.");
-        const txHash = await findSettlementTx(wallet.ownerPubkeyHash);
-        showDone(txHash);
-      } catch (error) {
-        toast((error as Error).message, { kind: "error", durationMs: 6000 });
-        showCashOut();
-      }
-    },
-  });
-
-  const actions = document.createElement("div");
-  actions.className = "fk-modal-actions";
-  actions.append(back, confirm);
-
-  panel.show(
-    steps.element,
-    createHeading("Cash out", "Withdraw your session balance back to your wallet."),
-    tile.element,
-    rows.element,
-    actions,
-    status.element,
-  );
+async function cashOut(address: string): Promise<void> {
+  try {
+    const result = await fikey.cashOut();
+    toast("Settled on-chain", { kind: "success" });
+    showDone(address, result.settlementTx);
+  } catch (error) {
+    toast((error as Error).message, { kind: "error", durationMs: 6000 });
+  }
 }
 
-// --- Screen: Done --------------------------------------------------------------
-
-function showDone(settlementTxHash?: string): void {
-  steps.set(4); // everything done
-
-  const tile = createTile({ eyebrow: "Settled on-chain", amountLabel: "" });
-  tile.amount.set(formatCkb(FUNDING_AMOUNT - spentInSession), "CKB", "back at your own address");
-
+function showDone(address: string, settlementTx?: string): void {
   const status = createStatusPill();
-  status.set("closed", "Session closed", shortAddress(wallet.ownerAddress));
-
-  const again = createButton({ label: "Play again", variant: "gradient", large: true, onClick: showApprove });
-
+  status.set("closed", "Session closed", shortAddress(address));
   const children: HTMLElement[] = [
-    steps.element,
-    createHeading("You're settled", `Played ${rounds} round${rounds === 1 ? "" : "s"}, spent ${formatCkb(spentInSession)} CKB. The rest is back under your keys alone.`),
-    tile.element,
+    createHeading("You're settled", `Played ${rounds} round${rounds === 1 ? "" : "s"}. Your balance is back under your keys alone.`),
   ];
-  if (settlementTxHash) {
-    const link = createButton({
+  if (settlementTx) {
+    children.push(createButton({
       label: "View settlement on explorer",
       variant: "ghost",
-      onClick: () => window.open(`${EXPLORER}${settlementTxHash}`, "_blank"),
-    });
-    children.push(link);
+      onClick: () => window.open(`https://pudge.explorer.nervos.org/transaction/${settlementTx}`, "_blank"),
+    }));
   }
-  children.push(again, status.element);
-  sessionId = undefined;
+  children.push(
+    createButton({ label: "Play again", variant: "primary", large: true, onClick: () => showLobby(address) }),
+    status.element,
+  );
   panel.show(...children);
 }
 
-// --- Boot -----------------------------------------------------------------------
-
-void showConnect();
+showConnect();
