@@ -1,18 +1,22 @@
 /**
- * The keychain's key material - generated with WebCrypto randomness and
- * persisted in THIS origin's localStorage. Because the wallet runs at its
- * own origin (embedded cross-origin by games), the browser isolates these
- * keys from any embedding page: a game can never read them, only receive the
- * derived address and signed results over postMessage.
+ * Encrypted keystore for the Fikey keychain.
  *
- * localStorage is fine for a testnet keychain; a production build would keep
- * the owner key in a passkey / secure enclave. Same trust shape: client-held
- * keys, on-chain enforcement.
+ * The owner + session private keys are generated with WebCrypto randomness
+ * and stored ONLY as ciphertext: encrypted with AES-256-GCM under a key
+ * derived from the user's password via PBKDF2 (210k iterations, SHA-256).
+ * The password is never stored; without it the keystore is unreadable, even
+ * to someone with full access to this browser's localStorage. Decryption
+ * happens in memory on unlock and the plaintext keys never touch disk.
+ *
+ * Because the wallet runs at its own origin (embedded cross-origin by games),
+ * the browser already isolates this storage from any embedding page; the
+ * password gates access on top of that.
  */
 import { ccc } from "@ckb-ccc/core";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 
-const STORAGE_KEY = "fikey.keychain.v1";
+const STORE_KEY = "fikey.keystore.v1";
+const PBKDF2_ITERATIONS = 210_000;
 
 export interface Keys {
   ownerPrivateKey: string;
@@ -22,47 +26,88 @@ export interface Keys {
   ownerAddress: string;
 }
 
-function blake160(pubkey: Uint8Array): string {
-  return ccc.hashCkb(pubkey).slice(0, 42);
+interface Keystore {
+  v: 1;
+  salt: string; // base64
+  iv: string; // base64
+  data: string; // base64 AES-GCM ciphertext of { ownerPrivateKey, sessionPrivateKey }
 }
 
-function randomKey(): string {
-  return ccc.hexFrom(crypto.getRandomValues(new Uint8Array(32)));
+const toB64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+const fromB64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+/** WebCrypto's lib.dom types want ArrayBuffer-backed BufferSource; our
+ *  Uint8Arrays are ArrayBufferLike-backed, so bridge them explicitly. */
+const bs = (u: Uint8Array): BufferSource => u as unknown as BufferSource;
+
+async function deriveAesKey(password: string, salt: Uint8Array): Promise<CryptoKey> {
+  const material = await crypto.subtle.importKey(
+    "raw",
+    bs(new TextEncoder().encode(password)),
+    "PBKDF2",
+    false,
+    ["deriveKey"],
+  );
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: bs(salt), iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
+    material,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+function blake160(pubkey: Uint8Array): string {
+  return ccc.hashCkb(pubkey).slice(0, 42);
 }
 
 async function derive(ownerPrivateKey: string, sessionPrivateKey: string): Promise<Keys> {
   const ownerPubkeyHash = blake160(secp256k1.getPublicKey(ccc.bytesFrom(ownerPrivateKey), true));
   const sessionPubkeyHash = blake160(secp256k1.getPublicKey(ccc.bytesFrom(sessionPrivateKey), true));
   const client = new ccc.ClientPublicTestnet();
-  const address = await ccc.Address.fromKnownScript(
-    client,
-    ccc.KnownScript.Secp256k1Blake160,
-    ownerPubkeyHash,
-  );
+  const address = await ccc.Address.fromKnownScript(client, ccc.KnownScript.Secp256k1Blake160, ownerPubkeyHash);
   return { ownerPrivateKey, sessionPrivateKey, ownerPubkeyHash, sessionPubkeyHash, ownerAddress: address.toString() };
 }
 
-export async function loadKeys(): Promise<Keys | null> {
-  const stored = localStorage.getItem(STORAGE_KEY);
-  if (!stored) return null;
-  try {
-    const { ownerPrivateKey, sessionPrivateKey } = JSON.parse(stored) as {
-      ownerPrivateKey: string;
-      sessionPrivateKey: string;
-    };
-    return await derive(ownerPrivateKey, sessionPrivateKey);
-  } catch {
-    return null;
-  }
+export function hasKeystore(): boolean {
+  return localStorage.getItem(STORE_KEY) !== null;
 }
 
-export async function createKeys(): Promise<Keys> {
-  const ownerPrivateKey = randomKey();
-  const sessionPrivateKey = randomKey();
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({ ownerPrivateKey, sessionPrivateKey }));
+/** Generate a fresh wallet, encrypt it under `password`, persist, and return the keys. */
+export async function createKeystore(password: string): Promise<Keys> {
+  const ownerPrivateKey = ccc.hexFrom(crypto.getRandomValues(new Uint8Array(32)));
+  const sessionPrivateKey = ccc.hexFrom(crypto.getRandomValues(new Uint8Array(32)));
+
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aesKey = await deriveAesKey(password, salt);
+  const plaintext = new TextEncoder().encode(JSON.stringify({ ownerPrivateKey, sessionPrivateKey }));
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: bs(iv) }, aesKey, bs(plaintext)));
+
+  const store: Keystore = { v: 1, salt: toB64(salt), iv: toB64(iv), data: toB64(ciphertext) };
+  localStorage.setItem(STORE_KEY, JSON.stringify(store));
   return derive(ownerPrivateKey, sessionPrivateKey);
 }
 
-export async function ensureKeys(): Promise<Keys> {
-  return (await loadKeys()) ?? (await createKeys());
+/** Decrypt the keystore with `password`. Throws "wrong password" on failure. */
+export async function unlockKeystore(password: string): Promise<Keys> {
+  const raw = localStorage.getItem(STORE_KEY);
+  if (!raw) throw new Error("no wallet found");
+  const store = JSON.parse(raw) as Keystore;
+  const aesKey = await deriveAesKey(password, fromB64(store.salt));
+  let plaintext: ArrayBuffer;
+  try {
+    plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bs(fromB64(store.iv)) }, aesKey, bs(fromB64(store.data)));
+  } catch {
+    throw new Error("wrong password");
+  }
+  const { ownerPrivateKey, sessionPrivateKey } = JSON.parse(new TextDecoder().decode(plaintext)) as {
+    ownerPrivateKey: string;
+    sessionPrivateKey: string;
+  };
+  return derive(ownerPrivateKey, sessionPrivateKey);
+}
+
+/** Permanently remove the keystore (used by "reset wallet"). */
+export function clearKeystore(): void {
+  localStorage.removeItem(STORE_KEY);
 }

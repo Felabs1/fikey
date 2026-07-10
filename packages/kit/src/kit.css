@@ -556,3 +556,22 @@
 }
 
 .fk-address-box:hover { border-color: var(--fk-line-strong); }
+
+.fk-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--fk-inset);
+  border: 1px solid var(--fk-line);
+  border-radius: var(--fk-radius-sm);
+  padding: 14px 15px;
+  color: var(--fk-text);
+  font: 15px var(--fk-font);
+  letter-spacing: normal;
+  outline: none;
+  transition: border-color 0.15s;
+}
+
+.fk-input:focus { border-color: var(--fk-text-dim); }
+.fk-input::placeholder { color: var(--fk-text-faint); }
+
+.fk-error { color: var(--fk-danger); font-size: 13px; min-height: 16px; line-height: 1.3; }

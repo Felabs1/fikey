@@ -3,7 +3,7 @@
  * would install - it re-exports the session lifecycle API with no direct
  * exposure of the underlying payment queue.
  */
-export { createSession, pay, closeSession, getStatus } from "@fikey/session";
+export { createSession, pay, closeSession, getStatus, resumeSession } from "@fikey/session";
 export type {
   Session,
   SessionConfig,
@@ -11,4 +11,5 @@ export type {
   SessionState,
   VaultRef,
   PaymentResult,
+  ResumeSessionParams,
 } from "@fikey/session";

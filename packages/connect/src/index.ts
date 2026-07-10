@@ -38,6 +38,9 @@ export interface FikeyConnectConfig {
 export interface FikeyConnect {
   connect(): Promise<FikeyAccount>;
   getAccount(): FikeyAccount | null;
+  /** Current session status. Resumes a session that survived a page reload,
+   *  without requiring the wallet to be unlocked (pay/cash-out are keyless). */
+  getSession(): Promise<FikeySession>;
   startSession(params?: StartSessionParams): Promise<FikeySession>;
   pay(params: PayParams): Promise<PayResult>;
   cashOut(): Promise<CashOutResult>;
@@ -162,6 +165,9 @@ export function createFikeyConnect(config: FikeyConnectConfig): FikeyConnect {
     },
     getAccount() {
       return account;
+    },
+    getSession() {
+      return request<FikeySession>("getSession");
     },
     startSession(params) {
       return request<FikeySession>("startSession", params ?? {});

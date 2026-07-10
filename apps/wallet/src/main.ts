@@ -14,8 +14,8 @@ import {
   type FikeyMethod, type FikeyAccount, type FikeySession,
   type StartSessionParams, type PayParams, type PayResult, type CashOutResult,
 } from "@fikey/connect/protocol";
-import { createSession, pay as sdkPay, closeSession, getStatus } from "@fikey/sdk";
-import { ensureKeys, type Keys } from "./keys.js";
+import { createSession, pay as sdkPay, closeSession, getStatus, resumeSession } from "@fikey/sdk";
+import { hasKeystore, createKeystore, unlockKeystore, clearKeystore, type Keys } from "./keys.js";
 import { ownerBalance, createVaultCell } from "./vault.js";
 import {
   FIBER_NODE_URL, CKB_RPC_URL, DEFAULT_RECEIVER_PUBKEY, FUNDING_AMOUNT,
@@ -64,10 +64,103 @@ let keys: Keys | null = null;
 let sessionId: string | undefined;
 let sessionCap = 0n;
 let sessionExpiry = 0;
+let sessionChannelId: string | undefined;
+let sessionPeer: string | undefined;
+let sessionVaultArgs: string | undefined;
 
 function account(): FikeyAccount {
   return { address: keys!.ownerAddress };
 }
+
+// --- session persistence (survives reloads; contains no secrets) -------------
+
+const SESSION_STORE = "fikey.session.v1";
+
+interface PersistedSession {
+  sessionId: string;
+  channelId: string;
+  cap: string;
+  spent: string;
+  expiresAt: number;
+  nodeUrl: string;
+  peerPubkey: string;
+  vaultArgs: string;
+}
+
+function persistSession(): void {
+  if (!sessionId || !sessionChannelId || !sessionPeer || !sessionVaultArgs) return;
+  const spent = sessionCap - getStatus(sessionId).remainingBudget;
+  const data: PersistedSession = {
+    sessionId,
+    channelId: sessionChannelId,
+    cap: sessionCap.toString(),
+    spent: spent.toString(),
+    expiresAt: sessionExpiry,
+    nodeUrl: FIBER_NODE_URL,
+    peerPubkey: sessionPeer,
+    vaultArgs: sessionVaultArgs,
+  };
+  localStorage.setItem(SESSION_STORE, JSON.stringify(data));
+}
+
+function clearPersistedSession(): void {
+  localStorage.removeItem(SESSION_STORE);
+}
+
+/** True if the channel is still ChannelReady (i.e. the session is live). */
+async function channelIsReady(channelId: string, peerPubkey: string): Promise<boolean> {
+  const res = await fetch(FIBER_NODE_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: Date.now(), jsonrpc: "2.0", method: "list_channels", params: [{ pubkey: peerPubkey }] }),
+  });
+  const data = (await res.json()) as { result?: { channels: { channel_id: string; state: { state_name: string } }[] } };
+  return (data.result?.channels ?? []).some((c) => c.channel_id === channelId && c.state.state_name === "ChannelReady");
+}
+
+/** On load, rebuild an active session from localStorage if its channel is
+ *  still open and unexpired. Needs no keys. */
+async function restoreSession(): Promise<void> {
+  const raw = localStorage.getItem(SESSION_STORE);
+  if (!raw) return;
+  let p: PersistedSession;
+  try {
+    p = JSON.parse(raw) as PersistedSession;
+  } catch {
+    clearPersistedSession();
+    return;
+  }
+  if (Date.now() >= p.expiresAt) {
+    clearPersistedSession();
+    return;
+  }
+  try {
+    if (!(await channelIsReady(p.channelId, p.peerPubkey))) {
+      clearPersistedSession();
+      return;
+    }
+  } catch {
+    return; // node unreachable right now - keep the descriptor, try again next load
+  }
+  resumeSession({
+    sessionId: p.sessionId,
+    channelId: p.channelId,
+    cap: BigInt(p.cap),
+    spent: BigInt(p.spent),
+    expiresAt: p.expiresAt,
+    nodeUrl: p.nodeUrl,
+    peerPubkey: p.peerPubkey,
+    vaultArgs: p.vaultArgs,
+  });
+  sessionId = p.sessionId;
+  sessionCap = BigInt(p.cap);
+  sessionExpiry = p.expiresAt;
+  sessionChannelId = p.channelId;
+  sessionPeer = p.peerPubkey;
+  sessionVaultArgs = p.vaultArgs;
+}
+
+let restoreReady: Promise<void> = restoreSession();
 
 function sessionStatus(): FikeySession {
   if (!sessionId) {
@@ -84,11 +177,101 @@ function sessionStatus(): FikeySession {
   };
 }
 
+// --- authentication ----------------------------------------------------------
+
+function passwordInput(placeholder: string): HTMLInputElement {
+  const input = document.createElement("input");
+  input.type = "password";
+  input.className = "fk-input";
+  input.placeholder = placeholder;
+  input.autocomplete = "off";
+  return input;
+}
+
+function errorLine(): HTMLElement {
+  const line = document.createElement("div");
+  line.className = "fk-error";
+  return line;
+}
+
+/** Render the create/unlock screen; resolves with keys, rejects if closed. */
+function authFlow(): Promise<Keys> {
+  return new Promise<Keys>((resolve, reject) => {
+    cancelCurrent = () => { cancelCurrent = null; hide(); reject(new Error("cancelled")); };
+    const done = (k: Keys) => { cancelCurrent = null; resolve(k); };
+
+    const renderUnlock = () => {
+      const input = passwordInput("Password");
+      const err = errorLine();
+      const submit = async () => {
+        try {
+          done(await unlockKeystore(input.value));
+        } catch (e) {
+          err.textContent = (e as Error).message;
+          input.value = "";
+          input.focus();
+        }
+      };
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter") void submit(); });
+      const reset = createButton({
+        label: "Reset wallet", variant: "ghost",
+        onClick: () => {
+          if (confirm("Erase this wallet and its keys from this browser? This cannot be undone.")) {
+            clearKeystore();
+            renderCreate();
+          }
+        },
+      });
+      panel.show(
+        createHeading("Unlock your wallet", "Enter your password to access your Fikey wallet."),
+        input, err,
+        createButton({ label: "Unlock", variant: "primary", large: true, onClick: () => void submit() }),
+        reset,
+      );
+      setTimeout(() => input.focus(), 0);
+    };
+
+    const renderCreate = () => {
+      const pw = passwordInput("Choose a password");
+      const pw2 = passwordInput("Confirm password");
+      const err = errorLine();
+      const submit = async () => {
+        if (pw.value.length < 6) { err.textContent = "Use at least 6 characters."; return; }
+        if (pw.value !== pw2.value) { err.textContent = "Passwords don't match."; return; }
+        done(await createKeystore(pw.value));
+      };
+      pw2.addEventListener("keydown", (e) => { if (e.key === "Enter") void submit(); });
+      panel.show(
+        createHeading("Create your wallet", "Set a password. It encrypts your keys in this browser — nobody can recover it for you, so keep it safe."),
+        pw, pw2, err,
+        createButton({ label: "Create wallet", variant: "primary", large: true, onClick: () => void submit() }),
+      );
+      setTimeout(() => pw.focus(), 0);
+    };
+
+    if (hasKeystore()) renderUnlock();
+    else renderCreate();
+  });
+}
+
+/** Keys in memory if unlocked, otherwise run the auth flow. */
+async function ensureUnlocked(): Promise<Keys> {
+  if (keys) return keys;
+  keys = await authFlow();
+  return keys;
+}
+
 // --- handlers ----------------------------------------------------------------
 
 async function handleConnect(id: number): Promise<void> {
-  keys = await ensureKeys();
   show();
+  try {
+    keys = await ensureUnlocked();
+  } catch {
+    hide();
+    respond(id, undefined, "connection rejected");
+    return;
+  }
   try {
     await ask<void>((resolve) => {
       const status = createStatusPill();
@@ -190,7 +373,14 @@ async function ensureFunded(): Promise<void> {
 
 async function handleStartSession(id: number, rawParams: unknown): Promise<void> {
   if (sessionId) { respond(id, sessionStatus()); return; }
-  keys = await ensureKeys();
+  show();
+  try {
+    keys = await ensureUnlocked();
+  } catch {
+    hide();
+    respond(id, undefined, "session declined");
+    return;
+  }
   const params = (rawParams ?? {}) as StartSessionParams;
   const cap = params.capCkb ? BigInt(Math.round(params.capCkb)) * 100_000_000n : DEFAULT_CAP_SHANNONS;
   const hours = params.hours ?? DEFAULT_SESSION_HOURS;
@@ -255,6 +445,10 @@ async function handleStartSession(id: number, rawParams: unknown): Promise<void>
     sessionId = session.id;
     sessionCap = cap;
     sessionExpiry = expiresAt;
+    sessionChannelId = session.channelId;
+    sessionPeer = receiverPubkey;
+    sessionVaultArgs = vault.args;
+    persistSession();
     feed.done("Session ready.");
     hide();
     emit("session", sessionStatus());
@@ -274,6 +468,7 @@ async function handlePay(id: number, rawParams: unknown): Promise<void> {
     const result = await sdkPay(sessionId, params.invoice);
     const ms = Math.round(performance.now() - started);
     if (result.status !== "Success") throw new Error(result.error ?? "payment failed");
+    persistSession();
     emit("session", sessionStatus());
     respond(id, { ok: true, ms } satisfies PayResult);
   } catch (error) {
@@ -289,11 +484,18 @@ async function handleCashOut(id: number): Promise<void> {
     const tile = createTile({ eyebrow: "Cashing out", amountLabel: "" });
     tile.amount.set(formatCkb(getStatus(sessionId).remainingBudget), "CKB", "settling to your address");
     panel.show(createHeading("Cash out", "Cooperatively closing your channel and returning the balance to your address."), tile.element, feed.element);
+    // Owner hash comes from the vault args (offset 2..22), so cash-out works
+    // for a resumed session even when the wallet is locked (keys === null).
+    const ownerHash = sessionVaultArgs ? `0x${sessionVaultArgs.slice(6, 46)}` : keys!.ownerPubkeyHash;
     await closeSession(sessionId, (m) => feed.push(m));
     feed.done("Settled on-chain.");
-    const settlementTx = await findSettlementTx(keys!.ownerPubkeyHash);
+    const settlementTx = await findSettlementTx(ownerHash);
     sessionId = undefined;
     sessionCap = 0n;
+    sessionChannelId = undefined;
+    sessionPeer = undefined;
+    sessionVaultArgs = undefined;
+    clearPersistedSession();
     hide();
     emit("session", sessionStatus());
     respond(id, { settlementTx } satisfies CashOutResult);
@@ -359,7 +561,7 @@ function copyableAddress(address: string): { nodes: HTMLElement[]; copyBtn: HTML
 // --- standalone dashboard (wallet opened directly, not embedded in a game) ---
 
 async function renderDashboard(): Promise<void> {
-  keys = await ensureKeys();
+  if (!keys) keys = await ensureUnlocked();
   const balance = await ownerBalance(keys.ownerPrivateKey).catch(() => 0n);
 
   const tile = createTile({ eyebrow: "Balance", amountLabel: "" });
@@ -401,9 +603,39 @@ async function renderDashboard(): Promise<void> {
     },
   });
 
+  const lockBtn = createButton({
+    label: "Lock", variant: "ghost",
+    onClick: () => { keys = null; void bootDashboard(); },
+  });
+
   const actions = document.createElement("div");
   actions.className = "fk-modal-actions";
   actions.append(refreshBtn, faucetBtn);
+
+  const actions2 = document.createElement("div");
+  actions2.className = "fk-modal-actions";
+  if (sessionId) {
+    actions2.append(createButton({
+      label: "Cash out session", variant: "ghost",
+      onClick: async () => {
+        const feed = createStatusFeed();
+        panel.show(createHeading("Cash out", "Closing your channel and settling to your address."), feed.element);
+        try {
+          const ownerHash = sessionVaultArgs ? `0x${sessionVaultArgs.slice(6, 46)}` : keys!.ownerPubkeyHash;
+          await closeSession(sessionId!, (m) => feed.push(m));
+          const tx = await findSettlementTx(ownerHash);
+          sessionId = undefined; sessionCap = 0n; sessionChannelId = undefined; sessionPeer = undefined; sessionVaultArgs = undefined;
+          clearPersistedSession();
+          toast(tx ? "Cashed out — settled on-chain" : "Cashed out", { kind: "success" });
+          void renderDashboard();
+        } catch (e) {
+          toast((e as Error).message, { kind: "error", durationMs: 6000 });
+          void renderDashboard();
+        }
+      },
+    }));
+  }
+  actions2.append(lockBtn);
 
   panel.show(
     createHeading("Fikey Wallet", "Your self-custodial game wallet. Games connect to this — your keys never leave it."),
@@ -412,6 +644,7 @@ async function renderDashboard(): Promise<void> {
     copyBtn,
     topupBtn,
     actions,
+    actions2,
     status.element,
     Object.assign(document.createElement("p"), {
       className: "fk-modal-fineprint",
@@ -442,6 +675,7 @@ if (isEmbedded) {
     const dispatch: Record<Exclude<FikeyMethod, "init">, () => void> = {
       connect: () => void handleConnect(msg.id),
       getAccount: () => respond(msg.id, keys ? account() : null),
+      getSession: () => void restoreReady.then(() => respond(msg.id, sessionStatus())),
       startSession: () => void handleStartSession(msg.id, msg.params),
       pay: () => void handlePay(msg.id, msg.params),
       cashOut: () => void handleCashOut(msg.id),
@@ -457,6 +691,17 @@ if (isEmbedded) {
   );
   send("control", { action: "ready" });
 } else {
-  // Opened directly: full, freely-interactive wallet dashboard.
-  void renderDashboard();
+  // Opened directly: unlock (or create) then the full wallet dashboard.
+  void bootDashboard();
+}
+
+async function bootDashboard(): Promise<void> {
+  try {
+    await ensureUnlocked();
+    await restoreReady; // reflect any resumed session in the dashboard
+    await renderDashboard();
+  } catch {
+    // Auth cancelled - re-show the unlock screen.
+    void bootDashboard();
+  }
 }

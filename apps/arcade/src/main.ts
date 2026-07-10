@@ -40,6 +40,8 @@ foot.className = "qd-foot";
 foot.textContent = "Runs on CKB testnet over Fiber. Your wallet and keys live in the Fikey keychain, not this game.";
 root.append(heroTitle, heroSub, panel.element, foot);
 
+const ADDRESS_STORE = "fikey.arcade.address";
+
 let rounds = 0;
 let bestMs: number | undefined;
 let session: FikeySession | null = null;
@@ -62,6 +64,7 @@ function showConnect(): void {
       onClick: async () => {
         try {
           const account = await fikey.connect();
+          localStorage.setItem(ADDRESS_STORE, account.address);
           toast("Wallet connected", { kind: "success" });
           showLobby(account.address);
         } catch (error) {
@@ -187,4 +190,24 @@ function showDone(address: string, settlementTx?: string): void {
   panel.show(...children);
 }
 
-showConnect();
+// On load, resume an active session if one survived a reload - no reconnect,
+// no re-approval, no password (pay/cash-out are keyless). Otherwise, connect.
+async function boot(): Promise<void> {
+  const savedAddress = localStorage.getItem(ADDRESS_STORE);
+  if (savedAddress) {
+    try {
+      const s = await fikey.getSession();
+      if (s.active) {
+        session = s;
+        toast("Session resumed", { kind: "success" });
+        showPlay(savedAddress);
+        return;
+      }
+    } catch {
+      // fall through to the connect screen
+    }
+  }
+  showConnect();
+}
+
+void boot();

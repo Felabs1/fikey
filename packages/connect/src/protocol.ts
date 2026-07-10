@@ -12,6 +12,7 @@ export type FikeyMethod =
   | "init"        // handshake: register the parent origin + app name
   | "connect"     // create/load wallet, return the account
   | "getAccount"  // current account or null
+  | "getSession"  // current session status (resumes across reloads; no unlock)
   | "startSession" // fund (if needed) + approve + open channel
   | "pay"         // pay an invoice from the active session (no UI)
   | "cashOut"     // cooperative close, settle to the owner address

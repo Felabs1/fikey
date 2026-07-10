@@ -127,6 +127,60 @@ export async function createSession(config: SessionConfig): Promise<Session> {
   return session;
 }
 
+export interface ResumeSessionParams {
+  sessionId: string;
+  channelId: string;
+  cap: bigint;
+  spent: bigint;
+  expiresAt: number;
+  nodeUrl: string;
+  peerPubkey: string;
+  /** The vault's 78-byte args hex - closeSession reads the owner hash from it. */
+  vaultArgs: string;
+}
+
+/**
+ * Rebuilds the in-memory state for a session whose channel is already open
+ * (e.g. after a page reload). The channel itself lives on the Fiber node, so
+ * only the client-side bookkeeping - the session record, its payment queue,
+ * and the minimal config closeSession needs - has to be reconstructed. No
+ * keys are required: pay() and closeSession() don't use them.
+ *
+ * The caller is responsible for verifying the channel is still ChannelReady
+ * (and unexpired) before calling this.
+ */
+export function resumeSession(params: ResumeSessionParams): Session {
+  const session: Session = {
+    id: params.sessionId,
+    cap: params.cap,
+    spent: params.spent,
+    expiresAt: params.expiresAt,
+    nodeUrl: params.nodeUrl,
+    channelId: params.channelId,
+    status: "open",
+  };
+  sessions.set(session.id, session);
+  queues.set(
+    session.id,
+    new PaymentQueue({
+      nodeUrl: params.nodeUrl,
+      pollIntervalMs: DEFAULT_POLL_INTERVAL_MS,
+      maxWaitTimeoutMs: DEFAULT_MAX_WAIT_TIMEOUT_MS,
+    } satisfies QueueConfig),
+  );
+  // Only vault.args, peerPubkey and nodeUrl are read by closeSession; the
+  // rest are placeholders (never used on the resume/close path).
+  configs.set(session.id, {
+    nodeUrl: params.nodeUrl,
+    ckbRpcUrl: "",
+    peerPubkey: params.peerPubkey,
+    sessionPrivateKey: "",
+    fundingAmount: 0n,
+    vault: { codeHash: "", hashType: "data2", args: params.vaultArgs, cellDeps: [] },
+  });
+  return session;
+}
+
 function getSessionOrThrow(sessionId: string): Session {
   const session = sessions.get(sessionId);
   if (!session) {
