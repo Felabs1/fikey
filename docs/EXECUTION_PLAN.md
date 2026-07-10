@@ -36,10 +36,16 @@ to build first and yields a working payment path early.
       lock (NOT the vault) as the funding source, signs it, submits via
       `submit_signed_funding_tx`, and confirms a channel opens to node2 and
       reaches `ChannelReady`.
-- [ ] ~~Repeat with a **non-standard / custom** lock script to confirm Fiber
+- [x] ~~Repeat with a **non-standard / custom** lock script to confirm Fiber
       accepts a custom `funding_lock_script` (+ `funding_lock_script_cell_deps`).~~
-      **Attempted 2026-07-09, INCONCLUSIVE (deferred, not rejected) — see
-      `docs/RESEARCH.md`.** A real `always_success` binary was deployed to
+      **RESOLVED 2026-07-10 — answered by Phase 4 itself: custom locks WORK.**
+      The vault script (custom code_hash, `data2`, spawn-based ckb-auth)
+      funded real channels end-to-end repeatedly (Phase 4 items 1-3); Fiber
+      treats the funding lock as opaque, and every failure en route was our
+      own script/client bug, never a Fiber rejection. The earlier
+      `always_success` attempt below stands as recorded (inconclusive,
+      infra-blocked) but is now moot.
+      <details><summary>Original 2026-07-09 inconclusive attempt (kept for history)</summary> A real `always_success` binary was deployed to
       testnet and every `open_channel_with_external_funding` call referencing
       it as `funding_lock_script` (+ `funding_lock_script_cell_deps`) failed
       with CKB-RPC-layer errors (`error decoding response body` /
@@ -52,19 +58,21 @@ to build first and yields a working payment path early.
       strength of the standard-lock confirmation (item 1) rather than keep
       spending testnet cycles debugging third-party gateway reliability;
       revisit this item later if time permits.
+      </details>
 - [x] Record the result in `docs/RESEARCH.md`.
-- [ ] If custom locks are rejected: flag that the vault-as-funding-lock approach
+- [x] If custom locks are rejected: flag that the vault-as-funding-lock approach
       needs to pivot (e.g. vault as a pre-channel escrow cell instead) and note
-      it as an explicit decision point. **N/A for now** — the result was
-      inconclusive (infra), not a rejection, so no pivot is indicated yet.
+      it as an explicit decision point. **RESOLVED 2026-07-10: no pivot needed
+      — custom locks confirmed working (see item 2).**
 
 **Risk / dependency:** The one true unknown in the whole design. Everything in
 Phases 3–4 assumes the vault can *be* the funding lock. This must be answered
 before investing in the real vault script, deploy, and integration — hence its
-position ahead of Phase 3. **Status:** de-risked enough to proceed — the
-standard-lock mechanism (item 1) is solidly confirmed end-to-end, which is
-the load-bearing part Phases 3–4 depend on; the custom-lock sub-question
-remains open but non-blocking (see note above).
+position ahead of Phase 3. **Status: FULLY RESOLVED (2026-07-10)** — the
+standard-lock mechanism was confirmed first (item 1), and the custom-lock
+question was definitively answered by Phase 4 running the vault itself as the
+funding lock end-to-end. The design's one true unknown is closed: yes, Fiber
+accepts a custom funding lock.
 
 ## Phase 3 — Vault script for real (only if Phase 2 passes)
 
@@ -242,8 +250,31 @@ know it can.
       vault inputs). Fixed with a faithful multi-input
       `generate_sighash_all` in `vault.ts`; the next run had two vault
       inputs again and succeeded. See docs/RESEARCH.md finding 5.
-- [ ] Get the full demo path working end to end: create wallet → approve session
+- [x] Get the full demo path working end to end: create wallet → approve session
       → play (real payments, cap-enforced) → cash out (real settlement).
+      **VERIFIED LIVE IN THE BROWSER (2026-07-10)**, user-clicked through all
+      four buttons at `pnpm --filter demo dev` (http://localhost:5173):
+      channel `0x65e88042...` opened from the vault (2 vault cells collected,
+      ChannelReady in 60s), 3 real invoice-backed payments all `Success`,
+      cooperative close settled in 51s - settlement cell
+      `0x58c5bc43...:0` (249.99999472 CKB) confirmed on the owner's standard
+      address via the indexer. Demo wiring: real vault config in
+      `apps/demo/src/main.ts`, three Vite dev proxies (`/rpc` → node1,
+      `/rpc-receiver` → node2 for invoice creation, `/ckb-rpc` → CKB testnet
+      gateway for funding-tx signing). Also added `onProgress` to the SDK
+      (`SessionConfig.onProgress` + `closeSession(id, onProgress?)`) so apps
+      can stream open/close stages to their UI - the demo log panel narrates
+      `CollaboratingFundingTx → AwaitingChannelReady → Channel ready`.
+      **Two more Fiber minimums discovered live (documented in
+      docs/RESEARCH.md):** raw funding amount must be >= 120 CKB, and the
+      acceptor's auto-accept minimum (node2: 100 CKB) applies to the
+      EFFECTIVE amount (funding - 120 CKB) - under 220 CKB total the open
+      silently stalls "pending manual acceptance" until it times out. Demo
+      funds 250 CKB (effective 130). Notes: "Create Wallet" remains the
+      scaffold's stub keypair (cosmetic - the real owner/session keys are
+      the fixed test keys committed in the vault args); payment routing
+      picks whichever node1↔node2 channel Fiber prefers, session cap
+      accounting in the SDK bounds the spend either way.
 
 **Risk / dependency:** The integration layer — depends on both a working queue
 (Phase 1) and a deployed vault confirmed usable as a funding lock (Phases 2–3).
@@ -254,11 +285,80 @@ Last of the build phases because it composes all prior ones.
 - [ ] Write the honest architecture / trust-model section: what's proven working
       vs what's designed-but-not-finished. Non-custodial at open/close,
       bounded-trust during the session — don't oversell as fully trustless.
+      Must include the product-gap analysis surfaced 2026-07-10: what exists
+      is the enforcement layer + SDK (the "account contract" half of a
+      Cartridge analogy); the consumer shell (hosted nodes, passkey wallet,
+      approval UI) is the roadmap half — Phase 6 builds the demo-grade
+      version of that shell.
 - [ ] Write up the two standalone infra findings as their own deliverables: the
       gossip false-positive + `--fiber-sync-network-graph false` workaround, and
       the `HoldTlcTimeout`-on-success observation. Both are submittable
       contributions even independent of the wallet.
-- [ ] Record a demo video (a working recording is safer than a live run).
+- [ ] Record a demo video — against the Phase 6 product experience, not the
+      bare dev demo page.
+
+## Phase 6 — Product experience (added 2026-07-10: remote, consumer-facing)
+
+Goal: judges (and any visitor with the link) experience Fikey the way a
+player would — wallet, one approval popup, a playable game with instant
+per-round micro-payments, cash out — with zero developer jargon and without
+running anything locally. Decisions made with the user: reaction/quick-draw
+game; UI built as a reusable "Fikey Kit" (the embeddable SDK-UI story, like
+Cartridge's controller); app/relay hostable on Render, fnn nodes on a small
+VPS (Render's HTTP-only ingress + ephemeral-by-default disks are a bad fit
+for a stateful P2P node whose disk IS channel money) — tunnel from the dev
+machine as the fallback for the judging window.
+
+- [x] **Fikey Kit**: small opinionated UI layer (design tokens + vanilla
+      TS/CSS components). No framework - consistent with the repo,
+      embeddable by any game. **DONE (2026-07-10), user-approved via visual
+      preview** (`packages/kit/preview.html`). Design language taken from
+      user-supplied reference mockups: glassmorphic wallet panel over a
+      dark stage with ambient glows, cyan→violet→orchid gradient accents,
+      Space Grotesk display type. Components: panel shell (logo badge +
+      close), Connect→Approve→Play→Cash-out stepper, feature tile with big
+      amount display, stat tiles, row list, gradient CTA buttons, status
+      pill, budget bar, session-approval modal, toasts, status feed (renders
+      the SDK's onProgress as a ticked checklist). All tokens in one `:root`
+      block; user-facing copy speaks CKB and plain language, never
+      shannons/invoices/channels.
+- [ ] **Real wallet flow**: in-browser owner+session keygen (replacing the
+      stub), localStorage persistence, and a vault-provisioning ("demo
+      faucet") endpoint that creates + funds a per-user vault on testnet
+      with THAT user's keys in the args - every visitor gets their own
+      genuinely non-custodial vault.
+- [x] **RPC relay backend**: one small service that serves the built app and
+      proxies ONLY a whitelist of the ~8 RPC methods the app needs to
+      node1/node2/CKB (never expose raw node RPC publicly - it controls the
+      node's funds), plus the faucet endpoint. **DONE + VERIFIED LIVE
+      (2026-07-10)** - `apps/relay` (zero-dependency node:http server +
+      @ckb-ccc/core for the faucet). Verified: allowed methods pass through,
+      `open_channel` and `send_transaction` correctly 403'd,
+      `/api/provision-vault` created a real 400 CKB vault on-chain
+      (`0x3298c97a...:0`) for a freshly generated keypair with a real 2h
+      expiry, 60s/IP rate limit returns 429. Env-configurable (PORT,
+      FIBER_NODE_URL, FIBER_RECEIVER_URL, CKB_RPC_URL, FAUCET_KEY_FILE,
+      APP_DIST for static hosting) - the single deployable unit for Phase 6
+      item 5.
+- [ ] **The game**: reaction/quick-draw built on the Kit - each attempt costs
+      0.1 CKB paid over Fiber in real time, live budget bar draining,
+      cash-out with an explorer link to the real settlement tx.
+- [ ] **Deploy**: runbook + config for VPS (nodes + relay) and/or Render
+      (app/relay), with tunnel fallback. User provisions the machine; code
+      and runbook come from this phase.
+
+**Scope boundaries (stated to the user, kept honest in the pitch):**
+one-directional payments only (player→game; payouts/P2P are a designed
+extension - the SDK's `spent` accounting doesn't track receiving yet);
+multiplayer works today in the sense that matters at the wallet layer (N
+players = N independent sessions/channels in parallel); the "consumer never
+runs a node" property holds because the OPERATOR runs the nodes - the trust
+model stays bounded-by-cap as documented in Phase 5's writeup.
+
+**Risk / dependency:** Pure product engineering on top of the proven Phase
+1-4 mechanism - no new protocol unknowns. Biggest schedule risk is UI
+polish time; biggest operational risk is node uptime during judging (VPS or
+tunnel discipline).
 
 **Risk / dependency:** Deliberately decoupled from Phase 3–4 completion so there
 is always a submittable artifact by the deadline even if the vault path isn't

@@ -70,7 +70,10 @@ export async function createSession(config: SessionConfig): Promise<Session> {
     } satisfies QueueConfig),
   );
 
+  const progress = config.onProgress ?? (() => {});
+
   const vaultLockScript = { code_hash: config.vault.codeHash, hash_type: config.vault.hashType, args: config.vault.args };
+  progress("Requesting channel open (node builds the unsigned funding tx)...");
   const { channel_id, unsigned_funding_tx } = await openChannelWithExternalFunding(config.nodeUrl, {
     pubkey: config.peerPubkey,
     funding_amount: `0x${config.fundingAmount.toString(16)}`,
@@ -88,6 +91,7 @@ export async function createSession(config: SessionConfig): Promise<Session> {
     funding_fee_rate: "0x7d0", // 2000
   });
   session.channelId = channel_id;
+  progress(`Channel ${channel_id.slice(0, 10)}... created; signing funding tx with the session key...`);
 
   const signedTx = await signVaultFundingTx({
     ckbRpcUrl: config.ckbRpcUrl,
@@ -96,20 +100,30 @@ export async function createSession(config: SessionConfig): Promise<Session> {
     pathFlag: 1, // session path
     privateKeyHex: config.sessionPrivateKey,
   });
+  progress("Submitting signed funding tx to the node...");
   await submitSignedFundingTx(config.nodeUrl, channel_id, signedTx);
 
-  const deadline = Date.now() + CHANNEL_READY_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const deadline = startedAt + CHANNEL_READY_TIMEOUT_MS;
+  let lastReportedState = "";
   while (Date.now() < deadline) {
     const channels = await listChannels(config.nodeUrl, config.peerPubkey);
     const channel = channels.find((c) => c.channel_id === channel_id);
     if (channel?.state.state_name === "ChannelReady") {
+      progress(`Channel ready after ${Math.round((Date.now() - startedAt) / 1000)}s.`);
       session.status = "open";
       return session;
+    }
+    const state = channel?.state.state_name ?? "(negotiating)";
+    if (state !== lastReportedState) {
+      progress(`Waiting for channel: ${state}...`);
+      lastReportedState = state;
     }
     await sleep(CHANNEL_READY_POLL_INTERVAL_MS);
   }
   // Left as "pending" rather than thrown - the channel may still complete
   // shortly after this returns, and pay() already tolerates "pending".
+  progress(`Channel not ready after ${Math.round(CHANNEL_READY_TIMEOUT_MS / 1000)}s - leaving session pending.`);
   return session;
 }
 
@@ -171,8 +185,9 @@ export async function pay(sessionId: string, invoice: string): Promise<PaymentRe
  * channel reaches `Closed`, then marks the session closed. Throws on
  * timeout rather than lying about the close having completed.
  */
-export async function closeSession(sessionId: string): Promise<void> {
+export async function closeSession(sessionId: string, onProgress?: (message: string) => void): Promise<void> {
   const session = getSessionOrThrow(sessionId);
+  const progress = onProgress ?? (() => {});
 
   if (!session.channelId) {
     // Nothing ever reached the chain - just tear down local state.
@@ -188,6 +203,7 @@ export async function closeSession(sessionId: string): Promise<void> {
   }
   const { ownerAuthHash } = parseVaultArgs(config.vault.args);
 
+  progress("Requesting cooperative shutdown (settling to the owner's address)...");
   await shutdownChannel(session.nodeUrl, {
     channel_id: session.channelId,
     close_script: {
@@ -198,15 +214,23 @@ export async function closeSession(sessionId: string): Promise<void> {
     fee_rate: "0x3e8", // 1000 shannons/KW - the close tx has standard-size witnesses (signed by the nodes' own funding lock, not the vault)
   });
 
-  const deadline = Date.now() + CHANNEL_CLOSED_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const deadline = startedAt + CHANNEL_CLOSED_TIMEOUT_MS;
+  let lastReportedState = "";
   while (Date.now() < deadline) {
     const channels = await listChannels(session.nodeUrl, config.peerPubkey, true);
     const channel = channels.find((c) => c.channel_id === session.channelId);
     if (channel?.state.state_name === "Closed") {
+      progress(`Settlement confirmed after ${Math.round((Date.now() - startedAt) / 1000)}s.`);
       session.status = "closed";
       queues.delete(sessionId);
       configs.delete(sessionId);
       return;
+    }
+    const state = channel?.state.state_name ?? "(unknown)";
+    if (state !== lastReportedState) {
+      progress(`Waiting for settlement: ${state}...`);
+      lastReportedState = state;
     }
     await sleep(CHANNEL_CLOSED_POLL_INTERVAL_MS);
   }

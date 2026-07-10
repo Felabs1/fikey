@@ -413,6 +413,20 @@ Operational learnings from the same debugging arc:
   eventually self-clean via "Abort funding on timeout", but that takes
   minutes.)
 
+- **Two stacked funding-amount minimums (2026-07-10, both confirmed live
+  during the demo click-through).** (1) `open_channel_with_external_funding`
+  rejects a raw funding amount under 12_000_000_000 shannons (120 CKB) with
+  an actor-startup panic. (2) The acceptor evaluates its auto-accept
+  minimum (`rpc.channel` default config; node2's is 100 CKB) against the
+  EFFECTIVE amount = funding − 120 CKB, not the raw amount — observed live:
+  funding 130 CKB surfaced on node2 as "CKB funding amount 1000000000 [10
+  CKB] is less than required auto-accept minimum", and the channel sat
+  "pending manual acceptance" (invisible to the opener beyond a stalled
+  RPC) until node1 aborted on its own 5-minute funding timeout. So the
+  practical floor for auto-accepted channels against a peer with a 100 CKB
+  minimum is 220 CKB; the demo funds 250 (effective 130 — matching the
+  `local_balance` the channel then reports).
+
 - **Fiber's funding fee estimate assumes standard-size (65-byte lock)
   witnesses.** The vault's witness lock is 66 bytes (path flag +
   signature), making the built tx fall exactly 1 shannon short of the

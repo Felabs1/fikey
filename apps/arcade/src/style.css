@@ -1,0 +1,78 @@
+/* Quick Draw game-specific styles - built on Fikey Kit tokens. */
+
+.qd-arena {
+  border-radius: var(--fk-radius);
+  border: 1px solid var(--fk-border);
+  background: var(--fk-glass-inset);
+  min-height: 190px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background 0.15s, border-color 0.15s, transform 0.1s;
+  text-align: center;
+  padding: 20px;
+}
+
+.qd-label {
+  font-family: var(--fk-font-display);
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.qd-sub {
+  color: var(--fk-text-dim);
+  font-size: 14px;
+}
+
+.qd-arena--idle { color: var(--fk-text-dim); }
+.qd-arena--idle .qd-label { font-size: 19px; }
+
+.qd-arena--armed {
+  background: linear-gradient(160deg, rgba(255, 197, 85, 0.10), rgba(255, 255, 255, 0.03));
+  border-color: rgba(255, 197, 85, 0.35);
+  cursor: crosshair;
+}
+
+.qd-arena--go {
+  background: linear-gradient(120deg, rgba(52, 224, 180, 0.35), rgba(111, 232, 242, 0.25));
+  border-color: var(--fk-live);
+  box-shadow: 0 0 40px rgba(52, 224, 180, 0.35), inset 0 0 60px rgba(52, 224, 180, 0.15);
+  cursor: crosshair;
+}
+
+.qd-arena--go .qd-label { font-size: 40px; }
+
+.qd-arena--result {
+  border-color: var(--fk-border-strong);
+}
+
+.qd-arena--result .qd-label {
+  font-size: 44px;
+  background: var(--fk-grad);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.qd-arena--toosoon {
+  background: linear-gradient(160deg, rgba(255, 125, 146, 0.12), rgba(255, 255, 255, 0.03));
+  border-color: rgba(255, 125, 146, 0.4);
+}
+
+.qd-arena--toosoon .qd-label { color: var(--fk-danger); }
+
+/* Footer hairline under the panel */
+.qd-foot {
+  margin-top: 18px;
+  text-align: center;
+  color: var(--fk-text-faint);
+  font-size: 12.5px;
+}
+
+.qd-foot a { color: var(--fk-text-dim); }

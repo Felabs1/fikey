@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fikey Kit — preview</title>
+  <link rel="stylesheet" href="./src/kit.css" />
+  <style>
+    body { margin: 0; }
+    .preview-grid { display: flex; flex-direction: column; gap: 40px; }
+    .preview-label { color: var(--fk-text-faint); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.12em; margin: 0 0 14px; }
+  </style>
+</head>
+<body class="fk-app">
+  <div class="fk-shell">
+    <h1 class="fk-h1">Play instantly.<br /><span class="fk-accent-text">Approve once.</span></h1>
+    <p class="fk-sub">Fikey Kit preview — the wallet panel a game ships to its players, rendered with live components.</p>
+
+    <div class="preview-grid">
+      <div>
+        <p class="preview-label">Screen 1 — ready to play</p>
+        <div id="screen-play"></div>
+      </div>
+
+      <div>
+        <p class="preview-label">Screen 2 — cash out</p>
+        <div id="screen-cashout"></div>
+      </div>
+
+      <div>
+        <p class="preview-label">Interactions</p>
+        <div class="fk-row" id="interactions"></div>
+      </div>
+
+      <div>
+        <p class="preview-label">Status feed (channel open simulation)</p>
+        <div id="screen-feed"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import {
+      createPanel, createHeading, createStepper, createTile, createStatTiles,
+      createRowList, createButton, createStatusPill, createBudgetBar,
+      createStatusFeed, requestApproval, toast, formatCkb, shortAddress,
+    } from "./dist/index.js";
+
+    const ADDRESS = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqd3sd4h6gju6kxeterg86a3czqvgnsk02qqaxsdx";
+    const STEPS = [
+      { label: "Connect" },
+      { label: "Approve" },
+      { label: "Play", icon: "🎮" },
+      { label: "Cash out", icon: "↗" },
+    ];
+
+    // ------- Screen 1: Ready to play -------
+    {
+      const panel = createPanel({ onClose: () => toast("Closed", { kind: "info" }) });
+      const steps = createStepper(STEPS);
+      steps.set(2); // Play active
+
+      const tile = createTile({ eyebrow: "Quick Draw · Round 7", badge: "LIVE", badgeLive: true, amountLabel: "Cost per round" });
+      tile.amount.set("0.1", "CKB");
+
+      const stats = createStatTiles();
+      stats.set([
+        { label: "Budget left", value: "217 CKB" },
+        { label: "Best time", value: "231 ms" },
+        { label: "Rounds", value: "7" },
+      ]);
+
+      const budget = createBudgetBar();
+      budget.set(21_700_000_000n, 30_000_000_000n);
+
+      const cta = createButton({ label: "Play a round", variant: "gradient", large: true, onClick: () => {
+        toast("Round played", { kind: "success", amount: "−0.1 CKB" });
+      }});
+
+      const status = createStatusPill();
+      status.set("live", "Session active", shortAddress(ADDRESS));
+
+      panel.show(
+        steps.element,
+        createHeading("Ready to play", "Your session is armed. Every round pays instantly over Fiber."),
+        tile.element,
+        stats.element,
+        budget.element,
+        cta,
+        status.element,
+      );
+      document.getElementById("screen-play").append(panel.element);
+    }
+
+    // ------- Screen 2: Cash out -------
+    {
+      const panel = createPanel({ onClose: () => toast("Closed", { kind: "info" }) });
+      const steps = createStepper(STEPS);
+      steps.set(3); // Cash out active
+
+      const tile = createTile({ eyebrow: "Available", amountLabel: "" });
+      tile.amount.set("216.9", "CKB", "settles to your own address");
+
+      const rows = createRowList();
+      rows.set([
+        { label: "To", value: shortAddress(ADDRESS), mono: true },
+        { label: "Network fee", value: "~0.000006 CKB" },
+        { label: "Arrives in", value: "~60 seconds" },
+      ]);
+
+      const cta = createButton({ label: "Confirm cash out", variant: "gradient", large: true, onClick: () => {
+        toast("Settling on-chain...", { kind: "info" });
+      }});
+
+      const status = createStatusPill();
+      status.set("pending", "Settling", shortAddress(ADDRESS));
+
+      panel.show(
+        steps.element,
+        createHeading("Cash out", "Withdraw your session balance back to your wallet."),
+        tile.element,
+        rows.element,
+        cta,
+        status.element,
+      );
+      document.getElementById("screen-cashout").append(panel.element);
+    }
+
+    // ------- Interactions -------
+    {
+      const row = document.getElementById("interactions");
+      row.append(createButton({ label: "Open approval modal", variant: "gradient", onClick: async () => {
+        const ok = await requestApproval({
+          appName: "Quick Draw",
+          cap: 30_000_000_000n,
+          expiresAt: Date.now() + 2 * 60 * 60 * 1000,
+          details: { Network: "CKB testnet", "Per-round cost": "0.1 CKB" },
+        });
+        toast(ok ? "Session approved" : "Session denied", { kind: ok ? "success" : "error" });
+      }}));
+      row.append(createButton({ label: "Payment toast", onClick: () => toast("Round played", { kind: "success", amount: "−0.1 CKB" }) }));
+      row.append(createButton({ label: "Error toast", variant: "ghost", onClick: () => toast("Payment failed", { kind: "error" }) }));
+    }
+
+    // ------- Status feed -------
+    {
+      const panel = createPanel({});
+      const feed = createStatusFeed();
+      panel.show(createHeading("Opening your session"), feed.element);
+      document.getElementById("screen-feed").append(panel.element);
+      const stages = [
+        "Requesting channel open...",
+        "Signing with your session key...",
+        "Waiting for the network: CollaboratingFundingTx...",
+        "Waiting for the network: AwaitingChannelReady...",
+      ];
+      let i = 0;
+      const tick = () => {
+        if (i < stages.length) { feed.push(stages[i++]); setTimeout(tick, 1300); }
+        else feed.done("Channel ready after 60s — play!");
+      };
+      tick();
+    }
+  </script>
+</body>
+</html>

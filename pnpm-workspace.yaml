@@ -2,6 +2,7 @@
 # NOT listed here - it has its own toolchain (see packages/vault-script/Cargo.toml).
 packages:
   - "packages/queue"
+  - "packages/kit"
   - "packages/session"
   - "packages/sdk"
   - "apps/*"

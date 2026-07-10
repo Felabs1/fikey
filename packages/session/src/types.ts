@@ -37,6 +37,13 @@ export interface SessionConfig {
   vault: VaultRef;
   /** CKB amount (shannons) to fund the new channel with. Must be within the vault's on-chain cap. */
   fundingAmount: bigint;
+  /**
+   * Optional hook for UI feedback during the multi-step channel-open flow
+   * (1-2 minutes on testnet): called with a short human-readable message at
+   * each stage, including live channel-state updates while waiting for the
+   * funding tx to confirm.
+   */
+  onProgress?: (message: string) => void;
 }
 
 export interface Session {

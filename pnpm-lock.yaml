@@ -8,6 +8,28 @@ importers:
 
   .: {}
 
+  apps/arcade:
+    dependencies:
+      '@ckb-ccc/core':
+        specifier: ^1.16.1
+        version: 1.16.1(typescript@5.9.3)
+      '@fikey/kit':
+        specifier: workspace:*
+        version: link:../../packages/kit
+      '@fikey/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@noble/curves':
+        specifier: ^2.2.0
+        version: 2.2.0
+    devDependencies:
+      typescript:
+        specifier: ^5.5.0
+        version: 5.9.3
+      vite:
+        specifier: ^5.4.0
+        version: 5.4.21(@types/node@24.13.3)
+
   apps/demo:
     dependencies:
       '@fikey/sdk':
@@ -19,7 +41,26 @@ importers:
         version: 5.9.3
       vite:
         specifier: ^5.4.0
-        version: 5.4.21(@types/node@22.7.5)
+        version: 5.4.21(@types/node@24.13.3)
+
+  apps/relay:
+    dependencies:
+      '@ckb-ccc/core':
+        specifier: ^1.16.1
+        version: 1.16.1(typescript@5.9.3)
+    devDependencies:
+      '@types/node':
+        specifier: ^24.0.0
+        version: 24.13.3
+      typescript:
+        specifier: ^5.5.0
+        version: 5.9.3
+
+  packages/kit:
+    devDependencies:
+      typescript:
+        specifier: ^5.5.0
+        version: 5.9.3
 
   packages/queue:
     devDependencies:
@@ -368,6 +409,9 @@ packages:
   '@types/node@22.7.5':
     resolution: {integrity: sha512-jML7s2NAzMWc//QSJ1a3prpk78cOPchGvXJsC3C6R6PSMoooztvRVQEz89gmBTBY1SPMaqo5teB4uNHPdetShQ==}
 
+  '@types/node@24.13.3':
+    resolution: {integrity: sha512-Dh8vAsV36ig5wa9OX4pXvMc9D3Veibfw2wix0CUwYODLD8nkj9UsLjASr49nPg+2eKzxhBV+v7L8pXvT4e639Q==}
+
   abitype@0.8.7:
     resolution: {integrity: sha512-wQ7hV8Yg/yKmGyFpqrNZufCxbszDe5es4AZGYPBitocfSqXtjrTG9JMWFcc4N30ukl2ve48aBTwt7NJxVQdU3w==}
     peerDependencies:
@@ -503,6 +547,9 @@ packages:
 
   undici-types@6.19.8:
     resolution: {integrity: sha512-ve2KP6f/JnbPBFyobGHuerC9g1FYGn/F8n1LWTwNxCEzd6IfqTwUQcNXgEtmmQ6DlRrC1hrSrBnCZPokRrDHjw==}
+
+  undici-types@7.18.2:
+    resolution: {integrity: sha512-AsuCzffGHJybSaRrmr5eHr81mwJU3kjw6M+uprWvCXiNeN9SOGwQ3Jn8jb8m3Z6izVgknn1R0FTCEAP2QrLY/w==}
 
   vite@5.4.21:
     resolution: {integrity: sha512-o5a9xKjbtuhY6Bi5S3+HvbRERmouabWbyUcpXXUA1u+GNUKoROi9byOJ8M0nHbHYHkYICiMlqxkg1KkYmm25Sw==}
@@ -771,6 +818,10 @@ snapshots:
     dependencies:
       undici-types: 6.19.8
 
+  '@types/node@24.13.3':
+    dependencies:
+      undici-types: 7.18.2
+
   abitype@0.8.7(typescript@5.9.3):
     dependencies:
       typescript: 5.9.3
@@ -945,13 +996,15 @@ snapshots:
 
   undici-types@6.19.8: {}
 
-  vite@5.4.21(@types/node@22.7.5):
+  undici-types@7.18.2: {}
+
+  vite@5.4.21(@types/node@24.13.3):
     dependencies:
       esbuild: 0.21.5
       postcss: 8.5.16
       rollup: 4.62.2
     optionalDependencies:
-      '@types/node': 22.7.5
+      '@types/node': 24.13.3
       fsevents: 2.3.3
 
   webidl-conversions@3.0.1: {}

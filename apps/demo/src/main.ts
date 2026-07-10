@@ -32,9 +32,15 @@ const VAULT = {
     { txHash: "0x12c569a258dd9c5bd99f632bb8314b1263b90921ba31496467580d6b79dd14a7", index: 0, depType: "code" as const },
   ],
 };
-// 100 CKB - leaves valid change back to the vault's ~300 CKB live cell and
-// stays under the vault's 300 CKB session cap.
-const FUNDING_AMOUNT = 10_000_000_000n;
+// 250 CKB. Two Fiber minimums stack here (both confirmed live): the raw
+// funding amount must be >= 120 CKB, AND the acceptor evaluates the
+// EFFECTIVE amount (funding minus that 120 CKB floor) against its
+// auto-accept minimum - node2's is 100 CKB, so anything under 220 CKB total
+// sits "pending manual acceptance" until the open times out. 250 CKB gives
+// an effective 130 CKB channel and stays under the vault's 300 CKB session
+// cap. The vault holds two cells (~300 + ~400 CKB); the funding builder
+// collects as many as it needs and returns change to the vault lock.
+const FUNDING_AMOUNT = 25_000_000_000n;
 
 const createWalletBtn = document.getElementById(
   "create-wallet",
@@ -87,6 +93,7 @@ approveSessionBtn.addEventListener("click", async () => {
     sessionPrivateKey: SESSION_PRIVATE_KEY,
     vault: VAULT,
     fundingAmount: FUNDING_AMOUNT,
+    onProgress: (message) => log(`  ${message}`),
   });
   sessionId = session.id;
   log(`Approved session ${session.id} (cap=${session.cap}, channel status: ${session.status}).`);
@@ -121,7 +128,7 @@ playBtn.addEventListener("click", async () => {
 cashOutBtn.addEventListener("click", async () => {
   if (!sessionId) return;
   log("Cashing out (cooperative close, takes ~1-3 min)...");
-  await closeSession(sessionId);
+  await closeSession(sessionId, (message) => log(`  ${message}`));
   log(
     `Closed session ${sessionId}. Channel balance settled on-chain to the owner's address.`,
   );
