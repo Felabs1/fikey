@@ -89,6 +89,12 @@ const NODE_METHODS = new Set([
 const RECEIVER_METHODS = new Set([
   "new_invoice",
   "parse_invoice",
+  // Recovery: a stuck channel open reserves funding cells on BOTH nodes
+  // independently (docs/RESEARCH.md, operational learnings), and the
+  // receiver's reservation survives an initiator-side abandon. Letting the
+  // wallet clear the peer-side copy of its own stuck channel only ever
+  // releases a reservation - it grants no authority over this node's funds.
+  "abandon_channel",
 ]);
 
 // L1 methods. Mostly read-only (funding-tx input resolution + settlement

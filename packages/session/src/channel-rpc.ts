@@ -96,3 +96,23 @@ export interface ShutdownChannelParams {
 export async function shutdownChannel(nodeUrl: string, params: ShutdownChannelParams): Promise<void> {
   await callRpc<null>(nodeUrl, "shutdown_channel", [params]);
 }
+
+/**
+ * Clears a stuck/incomplete channel attempt on ONE node. Field finding (see
+ * docs/RESEARCH.md "Vault as external funding lock", operational learnings):
+ * an abandoned open reserves the designated funding lock's cells on BOTH
+ * nodes independently - later opens from the same vault fail with "capacity
+ * not enough" even though get_live_cell says live - so call this on the
+ * initiator AND (if reachable) the peer. Peer-side stuck attempts eventually
+ * self-clean via fnn's "Abort funding on timeout", but that takes minutes.
+ *
+ * Confirmed live 2026-07-11 against two testnet fnn nodes (fnn source:
+ * channel module, `AbandonChannelParams { channel_id }`; "only channels not
+ * in Ready or Closed state can be abandoned"): a NegotiatingFunding stuck
+ * open moved to Closed on BOTH nodes, and a second open with the SAME
+ * funding lock succeeded immediately after - the reservation is released.
+ * See docs/RESEARCH.md "Session durability & recovery".
+ */
+export async function abandonChannel(nodeUrl: string, channelId: string): Promise<void> {
+  await callRpc<null>(nodeUrl, "abandon_channel", [{ channel_id: channelId }]);
+}

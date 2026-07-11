@@ -6,6 +6,9 @@
  */
 
 export const FIBER_NODE_URL = "/rpc";
+/** Receiver node (channel peer) via the relay - used only to clear the
+ *  peer-side reservation of a stuck channel open (abandonSession). */
+export const FIBER_RECEIVER_URL = "/rpc-receiver";
 export const CKB_RPC_URL = "/ckb-rpc";
 
 /** Default channel counterparty (the demo operator's receiver node, node2). A

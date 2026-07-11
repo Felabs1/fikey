@@ -1,4 +1,11 @@
-export type SessionState = "pending" | "open" | "closed" | "expired";
+/**
+ * "stale" is a recovery-only state: a persisted session whose channel can no
+ * longer be found (or never got a channel id before a crash). It is not
+ * payable; the only exits are abandonSession() (clears the node's funding-cell
+ * reservation and drops the record) or, if the channel later shows up in
+ * list_channels, a resumeSessions() pass promoting it back.
+ */
+export type SessionState = "pending" | "open" | "closed" | "expired" | "stale";
 
 export interface VaultCellDep {
   txHash: string;
