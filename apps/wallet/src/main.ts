@@ -20,6 +20,23 @@ import {
   type Session, type PersistedSession,
 } from "@fikey/sdk";
 import { hasKeystore, createKeystore, unlockKeystore, clearKeystore, type Keys } from "./keys.js";
+
+/** The channel counterparty is deployment state - resolve it from the relay,
+ *  falling back to the static default when the relay doesn't expose it. */
+let discoveredReceiverPubkey: string | undefined;
+async function discoverReceiverPubkey(): Promise<string> {
+  if (discoveredReceiverPubkey) return discoveredReceiverPubkey;
+  try {
+    const health = (await (await fetch("/api/health")).json()) as { receiverPubkey?: string | null };
+    if (typeof health.receiverPubkey === "string" && health.receiverPubkey) {
+      discoveredReceiverPubkey = health.receiverPubkey;
+      return discoveredReceiverPubkey;
+    }
+  } catch {
+    // relay unreachable - fall through to the static default
+  }
+  return DEFAULT_RECEIVER_PUBKEY;
+}
 import { ownerBalance, createVaultCell } from "./vault.js";
 import {
   FIBER_NODE_URL, FIBER_RECEIVER_URL, CKB_RPC_URL, DEFAULT_RECEIVER_PUBKEY, FUNDING_AMOUNT,
@@ -397,7 +414,7 @@ async function handleStartSession(id: number, rawParams: unknown): Promise<void>
   const params = (rawParams ?? {}) as StartSessionParams;
   const cap = params.capCkb ? BigInt(Math.round(params.capCkb)) * 100_000_000n : DEFAULT_CAP_SHANNONS;
   const hours = params.hours ?? DEFAULT_SESSION_HOURS;
-  const receiverPubkey = params.receiverPubkey ?? DEFAULT_RECEIVER_PUBKEY;
+  const receiverPubkey = params.receiverPubkey ?? (await discoverReceiverPubkey());
   const expiresAt = Date.now() + hours * 3_600_000;
 
   show();

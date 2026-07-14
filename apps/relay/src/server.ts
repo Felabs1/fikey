@@ -27,11 +27,15 @@
  *     vault-script + ckb-auth cells (defaults = current testnet deployment,
  *     see docs/EXECUTION_PLAN.md Phase 3 item 2)
  *   APP_DIST - path to the built game app to serve statically (optional)
+ *   WALLET_DIST - path to the built keychain (apps/wallet, built with base
+ *     /wallet/) served under /wallet on this same origin (optional)
+ *   HOST - bind address (default all interfaces; set 127.0.0.1 behind a
+ *     reverse proxy)
  */
 
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
 import { extname, join, normalize } from "node:path";
 import { ccc } from "@ckb-ccc/core";
 
@@ -44,6 +48,8 @@ const FIBER_NODE_URL = process.env.FIBER_NODE_URL ?? "http://127.0.0.1:8227";
 const FIBER_RECEIVER_URL = process.env.FIBER_RECEIVER_URL ?? "http://127.0.0.1:8237";
 const CKB_RPC_URL = process.env.CKB_RPC_URL ?? "https://testnet.ckbapp.dev/";
 const APP_DIST = process.env.APP_DIST;
+const WALLET_DIST = process.env.WALLET_DIST;
+const HOST = process.env.HOST;
 
 const VAULT_CODE_HASH =
   process.env.VAULT_CODE_HASH ?? "0x55b94fe60af6576e0ccf168dfe3721436eb384aefe18a9c23708f00d8148c32c";
@@ -338,6 +344,30 @@ async function topup(req: IncomingMessage, res: ServerResponse): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Receiver identity - the channel counterparty's pubkey is deployment
+// state (it changes whenever the receiver node gets a fresh key), so the
+// clients discover it from /api/health instead of hardcoding it.
+// ---------------------------------------------------------------------------
+
+let receiverPubkey: string | undefined;
+
+async function getReceiverPubkey(): Promise<string | undefined> {
+  if (receiverPubkey) return receiverPubkey;
+  try {
+    const response = await fetch(FIBER_RECEIVER_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "node_info", params: [] }),
+    });
+    const json = (await response.json()) as { result?: { pubkey?: string } };
+    if (typeof json.result?.pubkey === "string") receiverPubkey = json.result.pubkey;
+  } catch {
+    // receiver unreachable - leave undefined and retry on the next call
+  }
+  return receiverPubkey;
+}
+
+// ---------------------------------------------------------------------------
 // Static app hosting (production)
 // ---------------------------------------------------------------------------
 
@@ -353,13 +383,22 @@ const MIME: Record<string, string> = {
 };
 
 function serveStatic(res: ServerResponse, urlPath: string): void {
-  if (!APP_DIST) {
+  // The keychain build lives under /wallet on this same origin (its vite
+  // base is /wallet/), separate from the game's dist.
+  let dist = APP_DIST;
+  if (WALLET_DIST && (urlPath === "/wallet" || urlPath.startsWith("/wallet/"))) {
+    dist = WALLET_DIST;
+    urlPath = urlPath.slice("/wallet".length) || "/";
+  }
+  if (!dist) {
     send(res, 404, { error: "not found" });
     return;
   }
   const safePath = normalize(urlPath).replace(/^(\.\.[/\\])+/, "");
-  let filePath = join(APP_DIST, safePath === "/" ? "index.html" : safePath);
-  if (!existsSync(filePath)) filePath = join(APP_DIST, "index.html"); // SPA fallback
+  let filePath = join(dist, safePath === "/" ? "index.html" : safePath);
+  if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
+    filePath = join(dist, "index.html"); // SPA fallback
+  }
   try {
     const content = readFileSync(filePath);
     res.writeHead(200, {
@@ -396,10 +435,13 @@ const server = createServer((req, res) => {
 
   if (req.method === "GET") {
     if (url === "/api/health") {
-      send(res, 200, {
-        ok: true,
-        faucet: Boolean(FAUCET_KEY),
-        vaultCodeHash: VAULT_CODE_HASH,
+      void getReceiverPubkey().then((pubkey) => {
+        send(res, 200, {
+          ok: true,
+          faucet: Boolean(FAUCET_KEY),
+          vaultCodeHash: VAULT_CODE_HASH,
+          receiverPubkey: pubkey ?? null,
+        });
       });
       return;
     }
@@ -410,11 +452,12 @@ const server = createServer((req, res) => {
   send(res, 405, { error: "method not allowed" });
 });
 
-server.listen(PORT, () => {
-  console.log(`fikey relay listening on :${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`fikey relay listening on ${HOST ?? ""}:${PORT}`);
   console.log(`  /rpc          -> ${FIBER_NODE_URL} (${NODE_METHODS.size} methods)`);
   console.log(`  /rpc-receiver -> ${FIBER_RECEIVER_URL} (${RECEIVER_METHODS.size} methods)`);
   console.log(`  /ckb-rpc      -> ${CKB_RPC_URL} (${CKB_METHODS.size} methods)`);
   console.log(`  /api/provision-vault (faucet ${FAUCET_KEY ? "ENABLED" : "disabled - set FAUCET_KEY_FILE"})`);
   console.log(`  static app: ${APP_DIST ?? "(disabled - set APP_DIST)"}`);
+  console.log(`  static /wallet: ${WALLET_DIST ?? "(disabled - set WALLET_DIST)"}`);
 });

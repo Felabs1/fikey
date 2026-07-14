@@ -211,6 +211,9 @@ convenience, not the trust model.)
 
 ## 7. Hosting (operator guide)
 
+> Concrete VPS runbook (Caddy + systemd + fnn release binary):
+> [`DEPLOY.md`](./DEPLOY.md), with scripts under `deploy/`.
+
 To run Fikey for your game you need three things online:
 
 1. **Two Fiber nodes** — a payer node (opens channels, sends payments) and a

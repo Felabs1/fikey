@@ -52,7 +52,10 @@ export interface FikeyConnect {
 }
 
 export function createFikeyConnect(config: FikeyConnectConfig): FikeyConnect {
-  const walletOrigin = new URL(config.walletUrl).origin;
+  // walletUrl may be relative (e.g. "/wallet" when the relay serves the
+  // keychain build on the same origin as the game), so resolve against the
+  // current page before taking the origin used for postMessage checks.
+  const walletOrigin = new URL(config.walletUrl, location.href).origin;
   const appName = config.appName ?? document.title ?? "This app";
 
   // --- Overlay + iframe (injected into the game's DOM) ---

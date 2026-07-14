@@ -1,0 +1,15 @@
+[Unit]
+Description=Speed Duel matchmaking WebSocket server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=fikey
+WorkingDirectory=/opt/fikey/duel
+EnvironmentFile=/opt/fikey/env/duel.env
+ExecStart=/usr/bin/node /opt/fikey/duel/duel-server.js
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

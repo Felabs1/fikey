@@ -1,0 +1,17 @@
+# Fikey edge proxy. setup-vps.sh substitutes FIKEY_DOMAIN with the real
+# hostname (a domain you own, or <your-ip>.sslip.io for zero-DNS TLS) and
+# installs this at /etc/caddy/Caddyfile. Caddy then provisions Let's Encrypt
+# certificates automatically - HTTPS is required in production because the
+# wallet iframe relies on secure-context browser APIs.
+FIKEY_DOMAIN {
+	# Speed Duel matchmaking WebSocket (apps/speed-duel/server).
+	handle /duel {
+		reverse_proxy 127.0.0.1:8791
+	}
+
+	# Everything else - the game at /, the keychain at /wallet, the RPC
+	# whitelist proxy (/rpc, /rpc-receiver, /ckb-rpc) and /api - is the relay.
+	handle {
+		reverse_proxy 127.0.0.1:8790
+	}
+}

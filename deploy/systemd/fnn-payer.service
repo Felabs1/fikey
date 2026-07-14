@@ -1,0 +1,15 @@
+[Unit]
+Description=Fiber node (payer) - opens channels and sends Fikey session payments
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=fikey
+WorkingDirectory=/opt/fikey/fnn-payer
+EnvironmentFile=/opt/fikey/env/fnn.env
+ExecStart=/opt/fikey/bin/fnn -c /opt/fikey/fnn-payer/config.yml -d /opt/fikey/fnn-payer
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
