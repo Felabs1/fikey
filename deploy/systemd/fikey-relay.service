@@ -1,0 +1,15 @@
+[Unit]
+Description=Fikey relay - RPC whitelist proxy, faucet, static game + keychain
+After=network-online.target fnn-payer.service fnn-receiver.service
+Wants=network-online.target
+
+[Service]
+User=fikey
+WorkingDirectory=/opt/fikey/relay
+EnvironmentFile=/opt/fikey/env/relay.env
+ExecStart=/usr/bin/node /opt/fikey/relay/server.js
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

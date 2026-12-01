@@ -7,7 +7,10 @@ import { defineConfig } from "vite";
 // wallet too, so these become same-origin.
 const RELAY_URL = "http://127.0.0.1:8790";
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  // Production: the relay serves this build under /wallet (WALLET_DIST), so
+  // asset URLs must be /wallet/-prefixed. Dev keeps its own origin at root.
+  base: command === "build" ? "/wallet/" : "/",
   build: { target: "es2022" },
   server: {
     port: 5175,
@@ -18,4 +21,4 @@ export default defineConfig({
       "/api": { target: RELAY_URL, changeOrigin: true },
     },
   },
-});
+}));

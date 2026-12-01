@@ -651,3 +651,89 @@ Operational learnings from the same debugging arc:
   activity (down from ~100,260 CKB at the start of Phase 2). The throwaway
   funder key retains ~4,876 CKB, available for the Phase 4 live create/close
   flow work without needing another top-up from node2.
+
+## Session durability & recovery (added 2026-07-11)
+
+Sessions were pure in-memory state (`packages/session`'s module-level Maps;
+the keychain persisted only keys) while the channel a session opens outlives
+the page. Any reload/tab-close between `createSession` and `closeSession`
+lost the `channel_id` - leaving the channel open on the node with the vault's
+funded balance inside and nothing that would ever close it. Bounded by the
+cap, but stranded until a human force-closes by hand. This is not
+hypothetical: the sibling ckb-controller exploration produced exactly this
+failure three times in one afternoon of supervised multi-browser testing
+(one dangling funded channel + two force-closed commitment cells), and every
+recovery required chain forensics plus node-side access no player has. The
+`abandon_channel` learning above (reservations survive on BOTH nodes) was
+documented here but never wired into code.
+
+Fix (packages/session `store.ts` + additions to `session.ts`, surfaced
+through the SDK and wired into the keychain):
+
+- **Write-through persistence** - every recovery-relevant state change
+  (channel id assignment, spent, status) lands in a pluggable `SessionStore`
+  the moment it happens. The keychain swaps in a localStorage-backed store at
+  its origin (same isolation story as the keys); default stays in-memory.
+  The session private key is deliberately never persisted - it signs only
+  the funding tx, and a resumed session can pay and close without it (both
+  are node RPCs).
+- **`resumeSessions()`** - at keychain boot, rebuilds sessions from records,
+  reconciling each against `list_channels` (the node is the ground truth,
+  same principle as the payment poll loop): ChannelReady → payable again,
+  Closed → record dropped, vanished/never-had-an-id → `stale` (new
+  `SessionState`), node unreachable → record left untouched for a later
+  pass. A reconnecting game's `startSession` now reuses the live channel
+  instead of opening (and paying for) a second one.
+- **`abandonSession()`** - wires up the never-called `abandon_channel`, on
+  the initiator and (via the relay's `/rpc-receiver`, now allowlisted for
+  it) the peer, per the both-sides reservation finding above. Fails closed:
+  if abandon errors while `list_channels` still shows the channel, the
+  record is kept and the error rethrown - a recovery handle is never
+  dropped while the node still tracks the channel. Refused for `open`
+  sessions (those settle via `closeSession`).
+- **`syncSession()`** - status reconciliation against the node, so a
+  remotely-closed/force-closed channel is detected instead of `getStatus`
+  echoing the stale in-memory copy. The keychain's `disconnect` no longer
+  wipes the session (detaching a game does not end the session; ending it
+  is `cashOut`'s job).
+
+Covered by `packages/session/test/durability.test.mjs` (9 behavioral tests
+against the built package with a scripted fake node behind `global.fetch` -
+the real pipeline runs end-to-end, including the vault group sighash +
+recoverable signature inside `createSession`): write-through content,
+resume-after-reload (payable + closable without the key, `spent` intact),
+closed-while-away, stale + abandon (initiator+peer), unreachable-node
+no-guessing, the fail-closed abandon branch, open-session abandon refusal,
+remote-close detection, and memory-store default. `pnpm --filter
+@fikey/session test`.
+
+**Live abandon confirmation (2026-07-11).** The abandon path above was run
+against two real testnet fnn nodes (node1 payer `:8227`, node2 receiver
+`:8237`, freshly peered; both keys faucet-funded): a genuine stuck open
+(`open_channel_with_external_funding` with a funded standard secp lock,
+signed funding tx never submitted; both nodes showed `NegotiatingFunding`)
+was rebuilt from a persisted record - `resumeSessions()` classified it
+`pending` - then `abandonSession(id, { peerNodeUrl })` moved the channel to
+`Closed` on BOTH nodes, dropped the record, and a second
+`open_channel_with_external_funding` with the SAME funding lock succeeded
+immediately after (while reserved it fails "capacity not enough" - see the
+operational learnings above). Wire shape source-verified against fnn:
+`abandon_channel` lives in the **channel** RPC module (not dev),
+`AbandonChannelParams { channel_id }`, and per its own doc "only channels not
+in Ready or Closed state can be abandoned" - matching abandonSession's
+refusal to abandon an `open` session.
+
+**Live resume confirmation (2026-07-11) - the full recovery loop.** Two
+separate OS processes against the same two testnet nodes: process A created a
+real vault (tx `0x97b118b3...`, cap 300 CKB), opened a real vault-funded
+channel through `createSession` (real session-path group sighash; channel
+`0x67c66424...`, ChannelReady in 66s), then **exited without closing** - the
+crash simulation; the session private key died with it. Process B, from the
+persisted store records alone: `resumeSessions()` brought the session back as
+`open`, a real 1 CKB invoice (node2 `new_invoice`, no preimage needed on this
+build) was **paid through the recovered channel in 626ms** with `spent`
+write-through updating, and `closeSession` settled cooperatively in 42s -
+owner's address gained exactly **+249 CKB on-chain** (250 funded − 1 paid),
+record dropped. Recovery is live-proven end to end: a reload can no longer
+strand a session - live channels come back payable + closable with no keys,
+stuck ones are abandonable on both nodes (see the abandon confirmation above).

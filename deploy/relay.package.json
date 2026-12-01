@@ -1,0 +1,8 @@
+{
+  "name": "fikey-relay-deploy",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@ckb-ccc/core": "^1.16.1"
+  }
+}

@@ -26,6 +26,7 @@
 import { WebSocketServer, WebSocket } from "ws";
 
 const PORT = Number(process.env.PORT ?? 8791);
+const HOST = process.env.HOST; // set 127.0.0.1 behind a reverse proxy
 const PAY_TIMEOUT_MS = 60_000; // per payer; a duel dies if an entry stalls
 const COUNTDOWN_MS = 3_000;
 
@@ -159,7 +160,7 @@ function onClose(ws: WebSocket): void {
   endRoom(room);
 }
 
-const wss = new WebSocketServer({ port: PORT });
+const wss = new WebSocketServer({ port: PORT, host: HOST });
 
 wss.on("connection", (ws) => {
   ws.on("message", (raw) => onMessage(ws, raw));

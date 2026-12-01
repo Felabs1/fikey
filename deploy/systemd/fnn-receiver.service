@@ -1,0 +1,15 @@
+[Unit]
+Description=Fiber node (receiver) - issues invoices for the Fikey demo games
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=fikey
+WorkingDirectory=/opt/fikey/fnn-receiver
+EnvironmentFile=/opt/fikey/env/fnn.env
+ExecStart=/opt/fikey/bin/fnn -c /opt/fikey/fnn-receiver/config.yml -d /opt/fikey/fnn-receiver
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

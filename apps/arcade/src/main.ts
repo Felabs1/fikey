@@ -20,8 +20,27 @@ import { createInvoice } from "./backend.js";
 // Fikey wallet origin. In production these are real URLs; in dev the wallet
 // is a separate Vite app on :5175 (a distinct origin, so it isolates keys).
 const WALLET_URL = import.meta.env.DEV ? "http://localhost:5175" : "/wallet";
-const RECEIVER_PUBKEY = "021ebbaf3ebe084ebfb0e8d4e2d2c578cb06ff68f86d4d2d4a2bbcf4d043a51b84";
 const ROUND_COST = 10_000_000n; // 0.1 CKB per round
+
+// The channel counterparty is deployment state (the operator's receiver node
+// identity changes whenever that node gets a fresh key), so discover it from
+// the relay at session time; the constant is a dev-only fallback for when no
+// relay is reachable.
+const FALLBACK_RECEIVER_PUBKEY = "021ebbaf3ebe084ebfb0e8d4e2d2c578cb06ff68f86d4d2d4a2bbcf4d043a51b84";
+let receiverPubkeyCache: string | undefined;
+async function getReceiverPubkey(): Promise<string> {
+  if (receiverPubkeyCache) return receiverPubkeyCache;
+  try {
+    const health = (await (await fetch("/api/health")).json()) as { receiverPubkey?: string | null };
+    if (typeof health.receiverPubkey === "string" && health.receiverPubkey) {
+      receiverPubkeyCache = health.receiverPubkey;
+      return receiverPubkeyCache;
+    }
+  } catch {
+    // relay unreachable - fall through to the dev fallback
+  }
+  return FALLBACK_RECEIVER_PUBKEY;
+}
 
 const fikey = createFikeyConnect({ walletUrl: WALLET_URL, appName: "Quick Draw" });
 
@@ -88,7 +107,7 @@ function showLobby(address: string): void {
       large: true,
       onClick: async () => {
         try {
-          session = await fikey.startSession({ capCkb: 300, hours: 2, receiverPubkey: RECEIVER_PUBKEY });
+          session = await fikey.startSession({ capCkb: 300, hours: 2, receiverPubkey: await getReceiverPubkey() });
           toast("Session ready", { kind: "success" });
           rounds = 0; bestMs = undefined;
           showPlay(address);

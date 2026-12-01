@@ -14,14 +14,44 @@ import {
   type FikeyMethod, type FikeyAccount, type FikeySession,
   type StartSessionParams, type PayParams, type PayResult, type CashOutResult,
 } from "@fikey/connect/protocol";
-import { createSession, pay as sdkPay, closeSession, getStatus, resumeSession } from "@fikey/sdk";
+import {
+  createSession, pay as sdkPay, closeSession, getStatus,
+  setSessionStore, WebStorageSessionStore, resumeSessions, abandonSession,
+  type Session, type PersistedSession,
+} from "@fikey/sdk";
 import { hasKeystore, createKeystore, unlockKeystore, clearKeystore, type Keys } from "./keys.js";
+
+/** The channel counterparty is deployment state - resolve it from the relay,
+ *  falling back to the static default when the relay doesn't expose it. */
+let discoveredReceiverPubkey: string | undefined;
+async function discoverReceiverPubkey(): Promise<string> {
+  if (discoveredReceiverPubkey) return discoveredReceiverPubkey;
+  try {
+    const health = (await (await fetch("/api/health")).json()) as { receiverPubkey?: string | null };
+    if (typeof health.receiverPubkey === "string" && health.receiverPubkey) {
+      discoveredReceiverPubkey = health.receiverPubkey;
+      return discoveredReceiverPubkey;
+    }
+  } catch {
+    // relay unreachable - fall through to the static default
+  }
+  return DEFAULT_RECEIVER_PUBKEY;
+}
 import { ownerBalance, createVaultCell } from "./vault.js";
 import {
-  FIBER_NODE_URL, CKB_RPC_URL, DEFAULT_RECEIVER_PUBKEY, FUNDING_AMOUNT,
+  FIBER_NODE_URL, FIBER_RECEIVER_URL, CKB_RPC_URL, DEFAULT_RECEIVER_PUBKEY, FUNDING_AMOUNT,
   MIN_OWNER_BALANCE, DEFAULT_CAP_SHANNONS, DEFAULT_SESSION_HOURS,
   EXTERNAL_FAUCET_URL, EXPLORER_TX_URL,
 } from "./config.js";
+
+// Sessions must survive this frame: the channel a session opens outlives the
+// page, and losing the channel id to a reload strands the vault's funded
+// balance in a channel nothing will ever close. The session layer writes
+// every recovery-relevant state change through this store the moment it
+// happens (see @fikey/session store.ts) - same origin-isolation story as the
+// keys themselves (keys.ts).
+const sessionStore = new WebStorageSessionStore(localStorage);
+setSessionStore(sessionStore);
 
 // --- protocol plumbing -------------------------------------------------------
 
@@ -67,100 +97,97 @@ let sessionExpiry = 0;
 let sessionChannelId: string | undefined;
 let sessionPeer: string | undefined;
 let sessionVaultArgs: string | undefined;
+/** Recovered-but-dead sessions awaiting abandonSession (see restoreSessions). */
+let staleSessions: Session[] = [];
 
 function account(): FikeyAccount {
   return { address: keys!.ownerAddress };
 }
 
-// --- session persistence (survives reloads; contains no secrets) -------------
+// --- session recovery (survives reloads; contains no secrets) -----------------
 
-const SESSION_STORE = "fikey.session.v1";
-
-interface PersistedSession {
-  sessionId: string;
-  channelId: string;
-  cap: string;
-  spent: string;
-  expiresAt: number;
-  nodeUrl: string;
-  peerPubkey: string;
-  vaultArgs: string;
-}
-
-function persistSession(): void {
-  if (!sessionId || !sessionChannelId || !sessionPeer || !sessionVaultArgs) return;
-  const spent = sessionCap - getStatus(sessionId).remainingBudget;
-  const data: PersistedSession = {
-    sessionId,
-    channelId: sessionChannelId,
-    cap: sessionCap.toString(),
-    spent: spent.toString(),
-    expiresAt: sessionExpiry,
-    nodeUrl: FIBER_NODE_URL,
-    peerPubkey: sessionPeer,
-    vaultArgs: sessionVaultArgs,
-  };
-  localStorage.setItem(SESSION_STORE, JSON.stringify(data));
-}
-
-function clearPersistedSession(): void {
-  localStorage.removeItem(SESSION_STORE);
-}
-
-/** True if the channel is still ChannelReady (i.e. the session is live). */
-async function channelIsReady(channelId: string, peerPubkey: string): Promise<boolean> {
-  const res = await fetch(FIBER_NODE_URL, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ id: Date.now(), jsonrpc: "2.0", method: "list_channels", params: [{ pubkey: peerPubkey }] }),
-  });
-  const data = (await res.json()) as { result?: { channels: { channel_id: string; state: { state_name: string } }[] } };
-  return (data.result?.channels ?? []).some((c) => c.channel_id === channelId && c.state.state_name === "ChannelReady");
-}
-
-/** On load, rebuild an active session from localStorage if its channel is
- *  still open and unexpired. Needs no keys. */
-async function restoreSession(): Promise<void> {
-  const raw = localStorage.getItem(SESSION_STORE);
+/**
+ * One-time migration of the pre-store single-slot descriptor
+ * ("fikey.session.v1") into the session store, so sessions persisted by the
+ * previous wallet build aren't orphaned by the switch. The old blob lacked
+ * the vault code hash / cell deps - synthesize the same placeholders the old
+ * resume path used (closeSession only reads vault.args, peer and nodeUrl).
+ */
+function migrateLegacySessionBlob(): void {
+  const LEGACY_KEY = "fikey.session.v1";
+  const raw = localStorage.getItem(LEGACY_KEY);
   if (!raw) return;
-  let p: PersistedSession;
   try {
-    p = JSON.parse(raw) as PersistedSession;
+    const p = JSON.parse(raw) as {
+      sessionId: string; channelId: string; spent: string;
+      expiresAt: number; nodeUrl: string; peerPubkey: string; vaultArgs: string;
+    };
+    const record: PersistedSession = {
+      id: p.sessionId,
+      createdAt: Date.now(),
+      status: "open", // resumeSessions reconciles against the node anyway
+      channelId: p.channelId,
+      spent: p.spent,
+      nodeUrl: p.nodeUrl,
+      ckbRpcUrl: CKB_RPC_URL,
+      peerPubkey: p.peerPubkey,
+      vault: { codeHash: "", hashType: "data2", args: p.vaultArgs, cellDeps: [] },
+    };
+    sessionStore.put(record);
   } catch {
-    clearPersistedSession();
-    return;
+    // Unreadable legacy blob - nothing recoverable in it.
   }
-  if (Date.now() >= p.expiresAt) {
-    clearPersistedSession();
-    return;
-  }
-  try {
-    if (!(await channelIsReady(p.channelId, p.peerPubkey))) {
-      clearPersistedSession();
-      return;
-    }
-  } catch {
-    return; // node unreachable right now - keep the descriptor, try again next load
-  }
-  resumeSession({
-    sessionId: p.sessionId,
-    channelId: p.channelId,
-    cap: BigInt(p.cap),
-    spent: BigInt(p.spent),
-    expiresAt: p.expiresAt,
-    nodeUrl: p.nodeUrl,
-    peerPubkey: p.peerPubkey,
-    vaultArgs: p.vaultArgs,
-  });
-  sessionId = p.sessionId;
-  sessionCap = BigInt(p.cap);
-  sessionExpiry = p.expiresAt;
-  sessionChannelId = p.channelId;
-  sessionPeer = p.peerPubkey;
-  sessionVaultArgs = p.vaultArgs;
+  localStorage.removeItem(LEGACY_KEY);
 }
 
-let restoreReady: Promise<void> = restoreSession();
+/**
+ * Rebuild whatever the last page load left behind: a live channel becomes
+ * the active session again (a reconnecting game's startSession/getSession
+ * then reuses it instead of opening - and paying for - a second one), and
+ * dead/stuck records queue up for abandonSession. resumeSessions reconciles
+ * every record against list_channels, so the node stays the ground truth;
+ * cap/expiry come back from the persisted vault args, matching what's
+ * enforced on-chain. Needs no keys.
+ */
+async function restoreSessions(): Promise<void> {
+  migrateLegacySessionBlob();
+  try {
+    const report = await resumeSessions();
+    const live = report.resumed[0] ?? report.pending[0];
+    if (live) {
+      const record = sessionStore.list().find((r) => r.id === live.id);
+      sessionId = live.id;
+      sessionCap = live.cap;
+      sessionExpiry = live.expiresAt;
+      sessionChannelId = live.channelId;
+      sessionPeer = record?.peerPubkey;
+      sessionVaultArgs = record?.vault.args;
+    }
+    staleSessions = report.stale;
+  } catch {
+    // Node unreachable at boot - records stay persisted; nothing to restore yet.
+  }
+}
+
+let restoreReady: Promise<void> = restoreSessions();
+
+/** Clear stuck records (initiator + peer side - see abandonSession docs).
+ *  Best-effort per record: one failed cleanup shouldn't block the others. */
+async function clearStaleSessions(): Promise<number> {
+  let cleared = 0;
+  for (const stale of staleSessions) {
+    try {
+      await abandonSession(stale.id, { peerNodeUrl: FIBER_RECEIVER_URL });
+      cleared += 1;
+    } catch {
+      // Channel still known to the node but abandon failed - keep the record.
+    }
+  }
+  staleSessions = staleSessions.filter((s) => {
+    try { return getStatus(s.id).channelState !== "closed"; } catch { return false; }
+  });
+  return cleared;
+}
 
 function sessionStatus(): FikeySession {
   if (!sessionId) {
@@ -372,6 +399,9 @@ async function ensureFunded(): Promise<void> {
 }
 
 async function handleStartSession(id: number, rawParams: unknown): Promise<void> {
+  // A session persisted by a previous page load may still be restoring -
+  // never race it into opening (and paying for) a second channel.
+  await restoreReady;
   if (sessionId) { respond(id, sessionStatus()); return; }
   show();
   try {
@@ -384,7 +414,7 @@ async function handleStartSession(id: number, rawParams: unknown): Promise<void>
   const params = (rawParams ?? {}) as StartSessionParams;
   const cap = params.capCkb ? BigInt(Math.round(params.capCkb)) * 100_000_000n : DEFAULT_CAP_SHANNONS;
   const hours = params.hours ?? DEFAULT_SESSION_HOURS;
-  const receiverPubkey = params.receiverPubkey ?? DEFAULT_RECEIVER_PUBKEY;
+  const receiverPubkey = params.receiverPubkey ?? (await discoverReceiverPubkey());
   const expiresAt = Date.now() + hours * 3_600_000;
 
   show();
@@ -422,6 +452,12 @@ async function handleStartSession(id: number, rawParams: unknown): Promise<void>
       createHeading("Opening your session", "Creating your on-chain vault and payment channel. This takes a minute or two on testnet."),
       feed.element,
     );
+    if (staleSessions.length > 0) {
+      // Best-effort: releases node-side funding reservations left by earlier
+      // crashed/stuck opens before adding a new channel next to them.
+      feed.push(`Clearing ${staleSessions.length} stuck session${staleSessions.length === 1 ? "" : "s"} from a previous run...`);
+      await clearStaleSessions();
+    }
     feed.push("Locking funds into your vault...");
     const { vault } = await createVaultCell({
       ownerPrivateKey: keys.ownerPrivateKey,
@@ -442,13 +478,14 @@ async function handleStartSession(id: number, rawParams: unknown): Promise<void>
     });
     if (session.status !== "open") throw new Error("channel did not open in time");
 
+    // Recovery-relevant state is already persisted by the session layer's
+    // write-through; these locals only feed the UI + cash-out-while-locked.
     sessionId = session.id;
     sessionCap = cap;
     sessionExpiry = expiresAt;
     sessionChannelId = session.channelId;
     sessionPeer = receiverPubkey;
     sessionVaultArgs = vault.args;
-    persistSession();
     feed.done("Session ready.");
     hide();
     emit("session", sessionStatus());
@@ -460,6 +497,7 @@ async function handleStartSession(id: number, rawParams: unknown): Promise<void>
 }
 
 async function handlePay(id: number, rawParams: unknown): Promise<void> {
+  await restoreReady;
   const params = (rawParams ?? {}) as PayParams;
   if (!sessionId) { respond(id, { ok: false, error: "no active session" } satisfies PayResult); return; }
   if (!params.invoice) { respond(id, { ok: false, error: "missing invoice" } satisfies PayResult); return; }
@@ -468,7 +506,6 @@ async function handlePay(id: number, rawParams: unknown): Promise<void> {
     const result = await sdkPay(sessionId, params.invoice);
     const ms = Math.round(performance.now() - started);
     if (result.status !== "Success") throw new Error(result.error ?? "payment failed");
-    persistSession();
     emit("session", sessionStatus());
     respond(id, { ok: true, ms } satisfies PayResult);
   } catch (error) {
@@ -487,7 +524,7 @@ async function handleCashOut(id: number): Promise<void> {
     // Owner hash comes from the vault args (offset 2..22), so cash-out works
     // for a resumed session even when the wallet is locked (keys === null).
     const ownerHash = sessionVaultArgs ? `0x${sessionVaultArgs.slice(6, 46)}` : keys!.ownerPubkeyHash;
-    await closeSession(sessionId, (m) => feed.push(m));
+    await closeSession(sessionId, (m) => feed.push(m)); // drops the persisted record on success
     feed.done("Settled on-chain.");
     const settlementTx = await findSettlementTx(ownerHash);
     sessionId = undefined;
@@ -495,7 +532,6 @@ async function handleCashOut(id: number): Promise<void> {
     sessionChannelId = undefined;
     sessionPeer = undefined;
     sessionVaultArgs = undefined;
-    clearPersistedSession();
     hide();
     emit("session", sessionStatus());
     respond(id, { settlementTx } satisfies CashOutResult);
@@ -622,10 +658,9 @@ async function renderDashboard(): Promise<void> {
         panel.show(createHeading("Cash out", "Closing your channel and settling to your address."), feed.element);
         try {
           const ownerHash = sessionVaultArgs ? `0x${sessionVaultArgs.slice(6, 46)}` : keys!.ownerPubkeyHash;
-          await closeSession(sessionId!, (m) => feed.push(m));
+          await closeSession(sessionId!, (m) => feed.push(m)); // drops the persisted record on success
           const tx = await findSettlementTx(ownerHash);
           sessionId = undefined; sessionCap = 0n; sessionChannelId = undefined; sessionPeer = undefined; sessionVaultArgs = undefined;
-          clearPersistedSession();
           toast(tx ? "Cashed out — settled on-chain" : "Cashed out", { kind: "success" });
           void renderDashboard();
         } catch (e) {
@@ -634,6 +669,20 @@ async function renderDashboard(): Promise<void> {
         }
       },
     }));
+  }
+  if (staleSessions.length > 0) {
+    const clearBtn = createButton({
+      label: `Clear ${staleSessions.length} stuck session${staleSessions.length === 1 ? "" : "s"}`,
+      variant: "ghost",
+      onClick: async () => {
+        clearBtn.disabled = true;
+        clearBtn.textContent = "Clearing...";
+        const cleared = await clearStaleSessions();
+        toast(cleared > 0 ? `Cleared ${cleared}` : "Could not clear - node still tracks the channel", { kind: cleared > 0 ? "success" : "error" });
+        void renderDashboard();
+      },
+    });
+    actions2.append(clearBtn);
   }
   actions2.append(lockBtn);
 
@@ -679,7 +728,10 @@ if (isEmbedded) {
       startSession: () => void handleStartSession(msg.id, msg.params),
       pay: () => void handlePay(msg.id, msg.params),
       cashOut: () => void handleCashOut(msg.id),
-      disconnect: () => { sessionId = undefined; sessionCap = 0n; respond(msg.id, { ok: true }); },
+      // Disconnect detaches the game; it does NOT end the session. The
+      // channel (and the player's balance in it) persists and is picked up
+      // again by getSession/startSession - ending it is cashOut's job.
+      disconnect: () => respond(msg.id, { ok: true }),
     };
     dispatch[msg.method as Exclude<FikeyMethod, "init">]?.();
   });
